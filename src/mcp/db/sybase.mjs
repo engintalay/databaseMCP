@@ -134,12 +134,17 @@ class SybaseManager {
    * @param {string} name
    * @param {string} sql
    * @param {number} [limit]
+   * @param {{debug?: boolean}} [opts] - debug: true ise ham sürücü çıktısı da eklenir.
    */
-  async query(name, sql, limit) {
+  async query(name, sql, limit, opts = {}) {
     return withNoProxy(async () => {
       let rawSql = applySybaseLimit(sql, limit);
       const data = await this.execRaw(name, rawSql);
-      return normalizeResult(data);
+      const normalized = normalizeResult(data);
+      if (opts.debug) {
+        return { ...normalized, debug: { executedSql: rawSql, raw: data } };
+      }
+      return normalized;
     });
   }
 
@@ -147,18 +152,23 @@ class SybaseManager {
    * Yazma / DDL. Etkilenen satır sayısı sürücü tarafından döndürülmez.
    * @param {string} name
    * @param {string} sql
+   * @param {{debug?: boolean}} [opts] - debug: true ise ham sürücü çıktısı da eklenir.
    */
-  async execute(name, sql) {
+  async execute(name, sql, opts = {}) {
     return withNoProxy(async () => {
       const rawSql = sql.trim().replace(/;+\s*$/, '');
       const data = await this.execRaw(name, rawSql);
       const normalized = normalizeResult(data);
-      return {
+      const out = {
         success: true,
         // Sürücü write için etkilenen satır sayısını döndürmez.
         rowCount: 0,
         affectedUnknown: true,
       };
+      if (opts.debug) {
+        out.debug = { executedSql: rawSql, raw: data, normalized };
+      }
+      return out;
     });
   }
 

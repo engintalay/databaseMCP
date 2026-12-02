@@ -1,0 +1,504 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>databaseMCP</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --panel-2: #1e222b;
+    --border: #2a2f3a;
+    --text: #e6e9ef;
+    --muted: #9aa3b2;
+    --accent: #4f8cff;
+    --accent-2: #3a6fd8;
+    --ok: #3ecf8e;
+    --err: #ff6b6b;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  header .logo {
+    font-weight: 700;
+    letter-spacing: .2px;
+  }
+  header .logo span { color: var(--accent); }
+  header .spacer { flex: 1; }
+  button {
+    font: inherit;
+    color: var(--text);
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 14px;
+    cursor: pointer;
+    transition: background .15s, border-color .15s;
+  }
+  button:hover:not(:disabled) { background: #262b36; border-color: #3a4150; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+    font-weight: 600;
+  }
+  button.primary:hover:not(:disabled) { background: var(--accent-2); border-color: var(--accent-2); }
+  main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 14px 16px;
+    min-height: 0;
+  }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  select, textarea {
+    font: inherit;
+    color: var(--text);
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    outline: none;
+  }
+  select:focus, textarea:focus { border-color: var(--accent); }
+  select { min-width: 240px; }
+  textarea {
+    width: 100%;
+    min-height: 120px;
+    resize: vertical;
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1.55;
+  }
+  .status {
+    font-size: 12.5px;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: var(--ok); }
+  .dot.err { background: var(--err); }
+  .results {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .results-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel-2);
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  .results-head .spacer { flex: 1; }
+  .table-wrap { flex: 1; overflow: auto; }
+  table { border-collapse: collapse; width: 100%; font-family: var(--mono); font-size: 12.5px; }
+  th, td {
+    text-align: left;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+    max-width: 420px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  th {
+    position: sticky;
+    top: 0;
+    background: #20242e;
+    color: #cfd6e4;
+    font-weight: 600;
+    z-index: 1;
+  }
+  tbody tr:hover { background: #1b1f27; }
+  td.null { color: #6b7383; font-style: italic; }
+  .empty {
+    padding: 28px;
+    text-align: center;
+    color: var(--muted);
+  }
+  .error-box {
+    margin: 12px;
+    padding: 12px 14px;
+    border: 1px solid #5a2a2a;
+    background: #2a1717;
+    color: #ffb3b3;
+    border-radius: 8px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    white-space: pre-wrap;
+  }
+  /* Modal */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,.6);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    z-index: 50;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    width: min(900px, 100%);
+    max-height: 85vh;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 20px 60px rgba(0,0,0,.5);
+  }
+  .modal-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .modal-head h2 { margin: 0; font-size: 15px; }
+  .modal-head .spacer { flex: 1; }
+  .modal-body { padding: 16px; overflow: auto; }
+  .modal-body pre {
+    margin: 0;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .about-row { display: flex; gap: 12px; padding: 7px 0; border-bottom: 1px solid var(--border); }
+  .about-row:last-child { border-bottom: 0; }
+  .about-row .k { width: 130px; color: var(--muted); flex: none; }
+  .about-row .v { word-break: break-word; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .gh-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--panel-2);
+    color: var(--text);
+    font-weight: 600;
+  }
+  .gh-link:hover { border-color: var(--accent); text-decoration: none; }
+  .gh-link svg { width: 18px; height: 18px; fill: currentColor; }
+  .hint { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">database<span>MCP</span></div>
+  <div class="spacer"></div>
+  <button id="btn-debug" title="Son sorgunun ham servis (sürücü) sonucunu göster">Debug</button>
+  <button id="btn-about" title="Uygulama bilgisi">Hakkında</button>
+</header>
+
+<main>
+  <div class="toolbar">
+    <select id="connection" aria-label="Bağlantı seçimi">
+      <option value="">Bağlantı yükleniyor…</option>
+    </select>
+    <button class="primary" id="btn-run">Çalıştır</button>
+    <span class="status"><span class="dot" id="status-dot"></span><span id="status-text">Hazır</span></span>
+  </div>
+
+  <textarea id="query" spellcheck="false" placeholder="SELECT ...">SELECT 1 AS test</textarea>
+
+  <div class="results">
+    <div class="results-head">
+      <span id="result-meta">Henüz sorgu çalıştırılmadı.</span>
+      <span class="spacer"></span>
+      <span class="hint">Ctrl+Enter ile çalıştır</span>
+    </div>
+    <div class="table-wrap" id="table-wrap">
+      <div class="empty">Sonuçlar burada görünecek.</div>
+    </div>
+  </div>
+</main>
+
+<!-- Debug modal -->
+<div class="modal-backdrop" id="debug-modal">
+  <div class="modal">
+    <div class="modal-head">
+      <h2>Debug — Son Sorgunun Ham Servis Sonucu</h2>
+      <span class="spacer"></span>
+      <button id="btn-debug-copy">Kopyala</button>
+      <button id="btn-debug-close">Kapat</button>
+    </div>
+    <div class="modal-body"><pre id="debug-content">Yükleniyor…</pre></div>
+  </div>
+</div>
+
+<!-- About modal -->
+<div class="modal-backdrop" id="about-modal">
+  <div class="modal" style="width:min(560px,100%)">
+    <div class="modal-head">
+      <h2>Hakkında</h2>
+      <span class="spacer"></span>
+      <button id="btn-about-close">Kapat</button>
+    </div>
+    <div class="modal-body">
+      <div class="about-row"><div class="k">Uygulama</div><div class="v" id="about-name">databaseMCP</div></div>
+      <div class="about-row"><div class="k">Sürüm</div><div class="v" id="about-version">—</div></div>
+      <div class="about-row"><div class="k">Açıklama</div><div class="v" id="about-desc">—</div></div>
+      <div class="about-row"><div class="k">Lisans</div><div class="v" id="about-license">—</div></div>
+      <div class="about-row"><div class="k">Node.js</div><div class="v" id="about-node">—</div></div>
+      <div class="about-row">
+        <div class="k">GitHub</div>
+        <div class="v">
+          <a class="gh-link" id="about-github" href="https://github.com/engintalay/databaseMCP" target="_blank" rel="noopener noreferrer">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+            github.com/engintalay/databaseMCP
+          </a>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const connSel = $('connection');
+  const queryEl = $('query');
+  const runBtn = $('btn-run');
+  const statusDot = $('status-dot');
+  const statusText = $('status-text');
+  const resultMeta = $('result-meta');
+  const tableWrap = $('table-wrap');
+
+  let lastResult = null;
+
+  function setStatus(text, kind) {
+    statusText.textContent = text;
+    statusDot.className = 'dot' + (kind ? ' ' + kind : '');
+  }
+
+  function openModal(id) { $(id).classList.add('open'); }
+  function closeModal(id) { $(id).classList.remove('open'); }
+
+  async function loadConnections() {
+    try {
+      const res = await fetch('/api/connections');
+      const data = await res.json();
+      const list = data.connections || [];
+      connSel.innerHTML = '';
+      if (!list.length) {
+        connSel.innerHTML = '<option value="">Bağlantı tanımlı değil</option>';
+        return;
+      }
+      for (const c of list) {
+        const opt = document.createElement('option');
+        opt.value = c.name;
+        const env = c.environment ? ` [${c.environment}]` : '';
+        opt.textContent = `${c.name}${env} — ${c.type} ${c.host}:${c.port}`;
+        connSel.appendChild(opt);
+      }
+      setStatus('Hazır', 'ok');
+    } catch (err) {
+      connSel.innerHTML = '<option value="">Bağlantılar yüklenemedi</option>';
+      setStatus('Bağlantı listesi alınamadı', 'err');
+    }
+  }
+
+  function renderTable(rows, columns) {
+    tableWrap.innerHTML = '';
+    if (!rows || !rows.length) {
+      const div = document.createElement('div');
+      div.className = 'empty';
+      div.textContent = 'Sonuç kümesi boş.';
+      tableWrap.appendChild(div);
+      return;
+    }
+    const cols = columns && columns.length ? columns : Object.keys(rows[0]);
+    const table = document.createElement('table');
+    const thead = document.createElement('thead');
+    const trh = document.createElement('tr');
+    for (const c of cols) {
+      const th = document.createElement('th');
+      th.textContent = c;
+      trh.appendChild(th);
+    }
+    thead.appendChild(trh);
+    table.appendChild(thead);
+
+    const tbody = document.createElement('tbody');
+    for (const row of rows) {
+      const tr = document.createElement('tr');
+      for (const c of cols) {
+        const td = document.createElement('td');
+        const v = row[c];
+        if (v === null || v === undefined) {
+          td.textContent = 'NULL';
+          td.className = 'null';
+        } else if (typeof v === 'object') {
+          td.textContent = JSON.stringify(v);
+        } else {
+          td.textContent = String(v);
+        }
+        td.title = td.textContent;
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    tableWrap.appendChild(table);
+  }
+
+  function renderError(err) {
+    tableWrap.innerHTML = '';
+    const box = document.createElement('div');
+    box.className = 'error-box';
+    box.textContent = (err && (err.message || err.error)) || String(err);
+    tableWrap.appendChild(box);
+  }
+
+  async function runQuery() {
+    const connection = connSel.value;
+    const query = queryEl.value;
+    if (!connection) { setStatus('Önce bir bağlantı seçin', 'err'); return; }
+    if (!query.trim()) { setStatus('Sorgu boş', 'err'); return; }
+
+    runBtn.disabled = true;
+    setStatus('Çalışıyor…', '');
+    resultMeta.textContent = 'Sorgu çalıştırılıyor…';
+
+    try {
+      const res = await fetch('/api/query', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ connection, query }),
+      });
+      const data = await res.json();
+      lastResult = data;
+
+      if (!res.ok || data.success === false) {
+        renderError(data.error || data);
+        resultMeta.textContent = 'Hata';
+        setStatus('Hata', 'err');
+        return;
+      }
+
+      renderTable(data.rows, data.columns);
+      resultMeta.textContent =
+        `${data.rowCount} satır · ${data.durationMs} ms · ${data.connection} (${data.type})`;
+      setStatus('Tamamlandı', 'ok');
+    } catch (err) {
+      renderError(err);
+      resultMeta.textContent = 'Hata';
+      setStatus('Bağlantı hatası', 'err');
+    } finally {
+      runBtn.disabled = false;
+    }
+  }
+
+  async function showDebug() {
+    openModal('debug-modal');
+    const pre = $('debug-content');
+    pre.textContent = 'Yükleniyor…';
+    try {
+      const res = await fetch('/api/debug/last');
+      const data = await res.json();
+      pre.textContent = JSON.stringify(data, null, 2);
+    } catch (err) {
+      pre.textContent = 'Debug kaydı alınamadı: ' + (err.message || err);
+    }
+  }
+
+  async function showAbout() {
+    openModal('about-modal');
+    try {
+      const res = await fetch('/api/about');
+      const data = await res.json();
+      $('about-name').textContent = data.name || 'databaseMCP';
+      $('about-version').textContent = data.version || '—';
+      $('about-desc').textContent = data.description || '—';
+      $('about-license').textContent = data.license || '—';
+      $('about-node').textContent = data.node || '—';
+      if (data.github) {
+        const a = $('about-github');
+        a.href = data.github;
+        a.lastChild.textContent = ' ' + data.github.replace(/^https?:\/\//, '');
+      }
+    } catch {
+      /* statik bilgiler kalır */
+    }
+  }
+
+  runBtn.addEventListener('click', runQuery);
+  queryEl.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      runQuery();
+    }
+  });
+
+  $('btn-debug').addEventListener('click', showDebug);
+  $('btn-debug-close').addEventListener('click', () => closeModal('debug-modal'));
+  $('btn-debug-copy').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText($('debug-content').textContent);
+      $('btn-debug-copy').textContent = 'Kopyalandı';
+      setTimeout(() => ($('btn-debug-copy').textContent = 'Kopyala'), 1200);
+    } catch { /* yoksay */ }
+  });
+
+  $('btn-about').addEventListener('click', showAbout);
+  $('btn-about-close').addEventListener('click', () => closeModal('about-modal'));
+
+  for (const id of ['debug-modal', 'about-modal']) {
+    $(id).addEventListener('click', (e) => {
+      if (e.target === $(id)) closeModal(id);
+    });
+  }
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeModal('debug-modal');
+      closeModal('about-modal');
+    }
+  });
+
+  loadConnections();
+})();
+</script>
+</body>
+</html>

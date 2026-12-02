@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -19,12 +21,34 @@ const server = new Server(
       'ÖNEMLİ: tool çıktısı kullanıcıya görünmez; bu yüzden dönen dokümanı ÖZETLEMEDEN, ' +
       'eksiksiz ve kelimesi kelimesine markdown olarak yanıtına yaz. ' +
       'Akış: list_connections -> select_connection -> execute_query. ' +
-      'execute_query connection verilmezse aktif VT üzerinde çalışır.',
+      'execute_query connection verilmezse aktif VT üzerinde çalışır. ' +
+      'Ham JSON/debug için execute_query\'e debug:true verin veya debug_last_query tool\'unu çağırın.',
   }
 );
 
 // Aktif VT durumu (oturum bazında)
 let activeConnectionId = null;
+
+// Son sorgunun ham (debug) kaydı — oturum bazında bellekte tutulur.
+let lastQueryDebug = null;
+
+// Debug kaydının diske yazıldığı dosya (git'e düşmez: output/ gitignore'da).
+const DEBUG_FILE = path.join(import.meta.dirname, '..', '..', 'output', 'last-query.json');
+
+/**
+ * Son sorgu debug kaydını diske yazar. MCP stdio kanalını bozmamak için
+ * stdout'a ASLA yazılmaz; yalnızca dosyaya ve stderr'e yazılır.
+ * @param {object} record
+ */
+function persistDebug(record) {
+  try {
+    fs.mkdirSync(path.dirname(DEBUG_FILE), { recursive: true });
+    fs.writeFileSync(DEBUG_FILE, JSON.stringify(record, null, 2), 'utf8');
+  } catch (err) {
+    // Diske yazma başarısız olsa da sorgu sonucu etkilenmemeli.
+    process.stderr.write(`[databaseMCP] debug dosyası yazılamadı: ${err.message}\n`);
+  }
+}
 
 const tools = [
   {
@@ -48,7 +72,7 @@ const tools = [
   },
   {
     name: 'execute_query',
-    description: 'Veritabanında SQL sorgusu çalıştırır. Sadece SELECT sorguları için önerilir. connection parametresi verilmezse aktif VT kullanılır.',
+    description: 'Veritabanında SQL sorgusu çalıştırır. Sadece SELECT sorguları için önerilir. connection parametresi verilmezse aktif VT kullanılır. debug: true verilirse ham sürücü çıktısı (raw JSON) yanıta eklenir ve output/last-query.json dosyasına yazılır.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -57,9 +81,18 @@ const tools = [
           description: 'Connection ID (opsiyonel, verilmezse aktif VT kullanılır)' 
         },
         query: { type: 'string', description: 'SQL query to execute' },
+        debug: {
+          type: 'boolean',
+          description: 'true ise ham sürücü çıktısını (raw JSON) yanıta ekler ve output/last-query.json dosyasına yazar.',
+        },
       },
       required: ['query'],
     },
+  },
+  {
+    name: 'debug_last_query',
+    description: 'Son çalıştırılan sorgunun ham (debug) JSON kaydını döndürür. Kayıt yoksa hata döner. Parametre almaz.',
+    inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'help',
@@ -114,11 +147,17 @@ kavramı vardır: bir kez seçersiniz, sonraki sorgular o VT üzerinde çalış�
 
 3. execute_query
    SQL sorgusu çalıştırır. Sadece SELECT önerilir (yazma/DDL risklidir).
-   Parametre: { "query": "<SQL>", "connection": "<opsiyonel>" }
+   Parametre: { "query": "<SQL>", "connection": "<opsiyonel>", "debug": <opsiyonel bool> }
    - connection verilmezse aktif VT kullanılır.
    - Aktif VT yoksa ve connection verilmezse hata döner.
+   - debug: true verilirse ham sürücü çıktısı (raw JSON) yanıta eklenir.
 
-4. help
+4. debug_last_query
+   Son çalıştırılan sorgunun ham (debug) JSON kaydını döndürür.
+   Parametre almaz. Kayıt her sorguda otomatik tutulur; ayrıca
+   output/last-query.json dosyasına yazılır.
+
+5. help
    Bu dokümanı döndürür.
 
 ## Önerilen akış
@@ -141,6 +180,12 @@ kavramı vardır: bir kez seçersiniz, sonraki sorgular o VT üzerinde çalış�
   # Belirli bir bağlantı üzerinde (aktif VT'yi değiştirmeden)
   execute_query { "connection": "RAPOR", "query": "SELECT 1 AS test" }
 
+  # Ham JSON ile debug
+  execute_query { "query": "SELECT TOP 10 * FROM dbo.SOME_TABLE", "debug": true }
+
+  # Son sorgunun ham kaydını gör
+  debug_last_query
+
 ## Mevcut bağlantılar
 ${connLines}
 
@@ -151,6 +196,9 @@ ${connLines}
 - Aktif VT seçimi oturum (sunucu süreci) bazındadır; sunucu yeniden
   başlarsa sıfırlanır.
 - Sorgu sonuçları JSON olarak döner.
+- Debug: her sorgunun ham kaydı bellekte tutulur ve output/last-query.json
+  dosyasına yazılır. debug_last_query ile son kaydı, debug: true ile de
+  sorgu yanıtının içinde ham sürücü çıktısını alırsınız.
 - Yazma/DDL sorguları çalıştırmadan önce etkiyi (WHERE, satır sayısı)
   doğrulayın.
 - Bağlantı tanımları config.json içinde, şifreler dbpassword.json içinde
@@ -197,7 +245,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 
   if (name === 'execute_query') {
-    const { connection: connName, query } = request.params.arguments;
+    const { connection: connName, query, debug } = request.params.arguments;
     const { connections } = loadConfig();
 
     // VT belirtilmediyse aktif VT kullan
@@ -219,24 +267,63 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     const conn = resolveConnection(connections[selectedConnName]);
+    const startedAt = Date.now();
 
-    if (conn.type === 'sybase') {
-      const { SybaseManager } = await import('./db/sybase.mjs');
-      const db = new SybaseManager([conn]);
-      const result = await db.execute(conn.id, query);
+    try {
+      let result;
+
+      if (conn.type === 'sybase') {
+        const { SybaseManager } = await import('./db/sybase.mjs');
+        const db = new SybaseManager([conn]);
+        result = await db.execute(conn.id, query, { debug: Boolean(debug) });
+      } else if (conn.type === 'pg') {
+        const { PgManager } = await import('./db/pg.mjs');
+        const db = new PgManager(conn);
+        await db.connect();
+        try {
+          result = await db.execute(query, { debug: Boolean(debug) });
+        } finally {
+          await db.disconnect();
+        }
+      } else {
+        throw new Error(`Unsupported database type: ${conn.type}`);
+      }
+
+      // Debug kaydı: her sorguda tutulur (debug_last_query ile erişilebilir).
+      lastQueryDebug = {
+        timestamp: new Date().toISOString(),
+        connection: selectedConnName,
+        connectionId: conn.id,
+        type: conn.type,
+        query,
+        durationMs: Date.now() - startedAt,
+        success: true,
+        result,
+      };
+      persistDebug(lastQueryDebug);
+
       return ok({ result });
+    } catch (err) {
+      lastQueryDebug = {
+        timestamp: new Date().toISOString(),
+        connection: selectedConnName,
+        connectionId: conn.id,
+        type: conn.type,
+        query,
+        durationMs: Date.now() - startedAt,
+        success: false,
+        error: { name: err?.name, message: err?.message, stack: err?.stack },
+      };
+      persistDebug(lastQueryDebug);
+      throw err;
     }
+  }
 
-    if (conn.type === 'pg') {
-      const { PgManager } = await import('./db/pg.mjs');
-      const db = new PgManager(conn);
-      await db.connect();
-      const result = await db.execute(query);
-      await db.disconnect();
-      return ok({ result });
+  if (name === 'debug_last_query') {
+    if (!lastQueryDebug) {
+      throw new Error('Henüz çalıştırılmış bir sorgu yok. Önce execute_query kullanın.');
     }
-
-    throw new Error(`Unsupported database type: ${conn.type}`);
+    return ok({ debugFile: DEBUG_FILE, lastQuery: lastQueryDebug });
   }
 
   throw new Error(`Unknown tool: ${name}`);

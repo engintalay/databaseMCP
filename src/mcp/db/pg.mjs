@@ -147,15 +147,24 @@ export class PgManager {
     }
   }
 
-  async execute(sql) {
+  async execute(sql, opts = {}) {
     if (!this.client) {
       throw new Error('Not connected. Call connect() first.');
     }
-    const { rowCount } = await this.client.query(sql);
-    return { success: true, rowCount: rowCount || 0 };
+    const res = await this.client.query(sql);
+    const out = { success: true, rowCount: res.rowCount || 0 };
+    if (opts.debug) {
+      out.debug = {
+        executedSql: sql,
+        command: res.command,
+        fields: (res.fields || []).map((f) => ({ name: f.name, dataTypeID: f.dataTypeID })),
+        raw: res.rows,
+      };
+    }
+    return out;
   }
 
-  async query(sql, limit) {
+  async query(sql, limit, opts = {}) {
     if (!this.client) {
       throw new Error('Not connected. Call connect() first.');
     }
@@ -164,7 +173,16 @@ export class PgManager {
     if (limit && limit > 0 && !/\blimit\b/i.test(query)) {
       query += ` LIMIT ${Number(limit)}`;
     }
-    const { rows, rowCount } = await this.client.query(query);
-    return { rows, rowCount: rowCount || 0 };
+    const res = await this.client.query(query);
+    const out = { rows: res.rows, rowCount: res.rowCount || 0 };
+    if (opts.debug) {
+      out.debug = {
+        executedSql: query,
+        command: res.command,
+        fields: (res.fields || []).map((f) => ({ name: f.name, dataTypeID: f.dataTypeID })),
+        raw: res.rows,
+      };
+    }
+    return out;
   }
 }

@@ -14,3 +14,6 @@ output/
 # Log / geçici
 *.log
 .DS_Store
+
+# Serena (yerel araç durumu)
+.serena/

@@ -63,6 +63,29 @@ npm run status
 npm run stop
 ```
 
+## Web arayüzü
+
+MCP istemcisi olmadan, tarayıcıdan sorgu çalıştırmak için yerel arayüz:
+
+```bash
+./web.sh start      # http://127.0.0.1:7788
+./web.sh status
+./web.sh stop
+# veya
+npm run web
+npm run web:status
+npm run web:stop
+```
+
+Arayüz özellikleri:
+
+- Bağlantı seçimi ve SQL çalıştırma (Ctrl+Enter)
+- **Debug** düğmesi: son sorgunun **ham servis (sürücü) sonucunu** JSON olarak gösterir
+- **Hakkında** ekranı: sürüm, lisans, Node.js sürümü ve GitHub bağlantısı
+
+Varsayılan olarak yalnızca `127.0.0.1`'e bağlanır. `PORT` ve `HOST` ortam
+değişkenleriyle değiştirilebilir.
+
 ## Master anahtar
 
 Şifreli değerleri çözen aktif anahtar şu sırayla bulunur (yüksek → düşük öncelik):
@@ -126,6 +149,9 @@ eşleştiği `dbpassword.json` dosyasına yazılır:
 install.sh            # bağımlılık + master anahtar + göç
 run.sh / stop.sh      # sunucu başlat/dur
 status.sh             # durum raporu
+web.sh                # yerel web arayüzü (start/stop/status)
+public/               # web arayüzü (index.html)
+src/web/server.mjs    # web arayüzü HTTP sunucusu
 scripts/migrate-keys.js   # şifreli değerleri yeni anahtarla yenile (config + dbpassword.json, fail-closed)
 src/crypto.js         # AES-256-GCM şifreleme + anahtar yönetimi
 src/config.js         # global + proje konfigürasyonu (şifreleri dbpassword.json'a ayırır)
