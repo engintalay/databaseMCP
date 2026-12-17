@@ -51,7 +51,9 @@ export function generateSql({
   includePredictions = false,
   limit = 100,
   maxJoins = 12,
+  joinType = 'left',
 } = {}) {
+  const joinKw = String(joinType).toLowerCase() === 'inner' ? 'INNER JOIN' : 'LEFT OUTER JOIN';
   const center = String(table || '').trim();
   if (!center) throw new Error('Merkez tablo (table) gerekli.');
 
@@ -120,7 +122,7 @@ export function generateSql({
       );
       const on = conditions.join('\n       AND ');
       const suffix = e.verified ? '' : '  -- tahmin';
-      const text = `LEFT JOIN ${e.to} ${alias}\n       ON ${on}${suffix}`;
+      const text = `${joinKw} ${e.to} ${alias}\n       ON ${on}${suffix}`;
       const entry = { text, alias };
       if (e.verified || includePredictions) activeJoins.push(entry);
       else predictedJoins.push(entry);
@@ -385,7 +387,15 @@ export function buildCustomSql({
   limit = 100,
   columnsByTable = {},
   indexesByTable = {},
+  joinType = 'left',
+  joinTypesByTable = {},
 } = {}) {
+  const globalJoinKw = String(joinType).toLowerCase() === 'inner' ? 'INNER JOIN' : 'LEFT OUTER JOIN';
+  const kwFor = (table) => {
+    const t = joinTypesByTable?.[table] || joinTypesByTable?.[String(table).toUpperCase()];
+    if (t) return String(t).toLowerCase() === 'inner' ? 'INNER JOIN' : 'LEFT OUTER JOIN';
+    return globalJoinKw;
+  };
   const selected = [...new Set((tables || []).map((t) => String(t).trim()).filter(Boolean))];
   if (!selected.length) throw new Error('En az bir tablo seçin.');
   if (selected.length > 20) throw new Error('En fazla 20 tablo seçilebilir.');
@@ -459,6 +469,8 @@ export function buildCustomSql({
   const missing = [];
   let predictedCount = 0;
   let orgoidAuto = 0;
+  let innerCount = 0;
+  let leftCount = 0;
 
   for (const target of selected.slice(1)) {
     const sources = [...aliasByTable.values()].map((v) => v.name);
@@ -487,8 +499,10 @@ export function buildCustomSql({
       }
       if (step.predicted) predictedCount += 1;
       const note = step.predicted ? '  -- tahmin' : (!isSelected ? '  -- ara tablo' : '');
+      const kw = kwFor(step.to);
+      if (kw === 'INNER JOIN') innerCount += 1; else leftCount += 1;
       joins.push(
-        `LEFT JOIN ${step.to} ${alias}\n       ON ${conds.join('\n       AND ')}${note}`,
+        `${kw} ${step.to} ${alias}\n       ON ${conds.join('\n       AND ')}${note}`,
       );
     }
   }
@@ -541,7 +555,7 @@ export function buildCustomSql({
   const lines = [
     `-- databaseMCP — dinamik SQL (AI kullanılmadı)`,
     `-- merkez: ${seed}, tablolar: ${connectedSelected.join(', ')}${intermediates.length ? `, ara: ${intermediates.join(', ')}` : ''}`,
-    `-- join: ${joins.length} (tahmin: ${predictedCount})${orgoidAuto ? `, otomatik ORGOID eşitliği: ${orgoidAuto}` : ''}`,
+    `-- join: ${joins.length} (tahmin: ${predictedCount}, INNER: ${innerCount}, LEFT OUTER: ${leftCount})${orgoidAuto ? `, otomatik ORGOID eşitliği: ${orgoidAuto}` : ''}`,
   ];
   for (const w of warnings) lines.push(`-- UYARI: ${w}`);
   lines.push(`SELECT ${top}${orderedAliases.map((v) => `${v.alias}.*`).join('\n       ,')}`);
@@ -555,6 +569,8 @@ export function buildCustomSql({
     sql: lines.join('\n'),
     joins: joins.length,
     predicted: predictedCount,
+    joinInner: innerCount,
+    joinLeft: leftCount,
     tables: connectedSelected,
     intermediates,
     missing,

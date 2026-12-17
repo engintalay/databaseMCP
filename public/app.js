@@ -35,6 +35,8 @@
     genManual: [],
     genResult: null,
     genFilter: '',
+    genJoinType: 'left',
+    genJoinTypes: {},
   };
 
   function setStatus(text, kind) {
@@ -1253,6 +1255,7 @@
       x.title = 'Kaldır';
       x.addEventListener('click', () => {
         state.genTables = state.genTables.filter((n) => n !== t);
+        delete state.genJoinTypes[t];
         state.genSql = null;
         state.genResult = null;
         renderTab();
@@ -1269,13 +1272,31 @@
 
     /* --- kriter panelleri: kolon seç -> Kriter Ekle --- */
     const OPS = ['=', '<>', '>', '<', '>=', '<=', 'LIKE', 'IN', 'IS NULL', 'IS NOT NULL'];
-    for (const table of state.genTables) {
+    state.genTables.forEach((table, tableIdx) => {
       const detail = state.genDetails[table] || { columns: [], indexes: [] };
       const panel = el('div', 'gen-panel');
       const head = el('div', 'gen-table-name', table);
       if (detail.indexes.length) {
         head.appendChild(el('span', 'hint',
           ` · ${detail.indexes.length} indeks: ${detail.indexes.map((i) => i.name).join(', ')}`));
+      }
+      if (tableIdx > 0) {
+        head.appendChild(document.createTextNode('  Join: '));
+        const jtSel = el('select');
+        jtSel.className = 'gen-join-type';
+        jtSel.setAttribute('aria-label', `${table} join tipi`);
+        for (const [v, lbl] of [['', '(varsayılan)'], ['left', 'LEFT OUTER'], ['inner', 'INNER']]) {
+          const o = document.createElement('option');
+          o.value = v;
+          o.textContent = lbl;
+          if ((state.genJoinTypes[table] || '') === v) o.selected = true;
+          jtSel.appendChild(o);
+        }
+        jtSel.addEventListener('change', () => {
+          if (jtSel.value) state.genJoinTypes[table] = jtSel.value;
+          else delete state.genJoinTypes[table];
+        });
+        head.appendChild(jtSel);
       }
       panel.appendChild(head);
 
@@ -1352,7 +1373,7 @@
       brow.appendChild(critStatus);
       panel.appendChild(brow);
       wrap.appendChild(panel);
-    }
+    });
 
     /* --- elle ilişki (bağlanamayan tablolar için) --- */
     const relPanel = el('div', 'gen-panel');
@@ -1475,10 +1496,22 @@
     predChk.checked = true;
     predLabel.appendChild(predChk);
     predLabel.appendChild(document.createTextNode(' tahmin ilişkilerini de kullan'));
+    const joinSel = el('select');
+    joinSel.setAttribute('aria-label', 'Varsayılan join tipi');
+    joinSel.title = 'Varsayılan join tipi (tablo bazında değiştirilebilir)';
+    for (const [v, lbl] of [['left', 'LEFT OUTER JOIN'], ['inner', 'INNER JOIN']]) {
+      const o = document.createElement('option');
+      o.value = v;
+      o.textContent = lbl;
+      if (state.genJoinType === v) o.selected = true;
+      joinSel.appendChild(o);
+    }
+    joinSel.addEventListener('change', () => { state.genJoinType = joinSel.value; });
     const genBtn = el('button', 'primary', 'Sorguyu Üret');
     const status = el('span', 'form-status');
     row.appendChild(limitEl);
     row.appendChild(predLabel);
+    row.appendChild(joinSel);
     row.appendChild(genBtn);
     row.appendChild(status);
     wrap.appendChild(row);
@@ -1528,6 +1561,8 @@
           manualRelations: state.genManual,
           includePredictions: predChk.checked,
           limit: Number(limitEl.value || 0),
+          joinType: state.genJoinType,
+          joinTypesByTable: { ...state.genJoinTypes },
         });
         state.genSql = r.sql || '';
         state.genResult = r;

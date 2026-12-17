@@ -362,6 +362,7 @@ const server = http.createServer(async (req, res) => {
           includePredictions: Boolean(body?.includePredictions),
           limit: body?.limit,
           maxJoins: body?.maxJoins,
+          joinType: body?.joinType,
         });
         return sendJson(res, 200, { ok: true, ...result, table: canonical });
       } catch (err) {
@@ -441,6 +442,8 @@ const server = http.createServer(async (req, res) => {
           limit: body?.limit,
           columnsByTable,
           indexesByTable,
+          joinType: body?.joinType,
+          joinTypesByTable: body?.joinTypesByTable || {},
         });
         return sendJson(res, 200, { ok: true, ...result });
       } catch (err) {
