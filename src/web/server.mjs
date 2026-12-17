@@ -8,10 +8,14 @@
  * Uçlar:
  *   GET  /                  -> arayüz (public/index.html)
  *   GET  /api/connections   -> bağlantı listesi
- *   GET  /api/schema        -> tablolar + ilişkiler (?connection=X)
- *   GET  /api/table         -> tablo detayı (?connection=X&table=Y)
+ *   POST /api/connections   -> bağlantı ekle/güncelle (şifre şifreli saklanır)
+ *   DELETE /api/connections/:name -> bağlantı sil
+ *   POST /api/connections/test    -> bağlantıyı test et (ping)
+ *   GET  /api/databases     -> sunucudaki veritabanları (?connection=X)
+ *   GET  /api/schema        -> tablolar + ilişkiler (?connection=X&database=Y)
+ *   GET  /api/table         -> tablo detayı (?connection=X&database=Y&table=Z)
  *   POST /api/schema/refresh-> şema önbelleğini temizler
- *   POST /api/query         -> { connection, query } çalıştırır (debug)
+ *   POST /api/query         -> { connection, database, query } çalıştırır (debug)
  *   GET  /api/debug/last    -> son sorgunun ham JSON kaydı
  *   GET  /api/about         -> uygulama bilgisi (sürüm, GitHub)
  *
@@ -22,8 +26,14 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { loadConfig, resolveConnection } from '../config.mjs';
-import { getSchema, getTableDetail, clearSchemaCache } from './schema.mjs';
+import {
+  loadConfig,
+  resolveConnection,
+  saveConnection,
+  deleteConnection,
+  testConnection,
+} from '../config.mjs';
+import { getSchema, getTableDetail, clearSchemaCache, listDatabases } from './schema.mjs';
 
 const ROOT = path.join(import.meta.dirname, '..', '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -87,6 +97,8 @@ function listConnections() {
     host: c.host,
     port: c.port,
     database: c.database || c.dbname || null,
+    username: c.username || c.user || null,
+    hasPassword: typeof c.password === 'string' && c.password !== '',
   }));
 }
 
@@ -94,7 +106,7 @@ function listConnections() {
  * Sorguyu çalıştırır ve ham sürücü çıktısını da döndürür.
  * SELECT/WITH -> query (satırlar), diğerleri -> execute (yazma/DDL).
  */
-async function runQuery({ connection, query }) {
+async function runQuery({ connection, database, query }) {
   const { connections } = loadConfig();
 
   if (!connection) throw new Error('Bağlantı seçilmedi.');
@@ -102,19 +114,20 @@ async function runQuery({ connection, query }) {
   if (!query || !String(query).trim()) throw new Error('Sorgu boş.');
 
   const conn = resolveConnection(connections[connection]);
+  const dbName = database || conn.dbname || null;
   const isSelect = /^\s*(select|with)\b/i.test(String(query));
   const startedAt = Date.now();
 
   let result;
   if (conn.type === 'sybase') {
     const { SybaseManager } = await import('../mcp/db/sybase.mjs');
-    const db = new SybaseManager([conn]);
+    const db = new SybaseManager([{ ...conn, dbname: dbName, name: conn.id }]);
     result = isSelect
       ? await db.query(conn.id, query, 0, { debug: true })
       : await db.execute(conn.id, query, { debug: true });
   } else if (conn.type === 'pg') {
     const { PgManager } = await import('../mcp/db/pg.mjs');
-    const db = new PgManager(conn);
+    const db = new PgManager({ ...conn, database: dbName });
     await db.connect();
     try {
       result = isSelect
@@ -138,6 +151,7 @@ async function runQuery({ connection, query }) {
     connection,
     connectionId: conn.id,
     type: conn.type,
+    database: dbName,
     query,
     executedSql: result?.debug?.executedSql ?? query,
     durationMs: Date.now() - startedAt,
@@ -182,11 +196,53 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { connections: listConnections() });
     }
 
-    if (pathname === '/api/schema' && req.method === 'GET') {
+    if (pathname === '/api/connections' && req.method === 'POST') {
+      try {
+        const body = await readBody(req);
+        const saved = saveConnection(body);
+        clearSchemaCache();
+        return sendJson(res, 200, { ok: true, connection: saved });
+      } catch (err) {
+        return sendJson(res, 400, { error: err?.message || String(err) });
+      }
+    }
+
+    if (pathname === '/api/connections/test' && req.method === 'POST') {
+      try {
+        const body = await readBody(req);
+        return sendJson(res, 200, await testConnection(body));
+      } catch (err) {
+        return sendJson(res, 200, { ok: false, error: err?.message || String(err) });
+      }
+    }
+
+    if (pathname.startsWith('/api/connections/') && req.method === 'DELETE') {
+      const name = decodeURIComponent(pathname.slice('/api/connections/'.length));
+      try {
+        const out = deleteConnection(name);
+        clearSchemaCache();
+        return sendJson(res, 200, out);
+      } catch (err) {
+        return sendJson(res, 400, { error: err?.message || String(err) });
+      }
+    }
+
+    if (pathname === '/api/databases' && req.method === 'GET') {
       const connection = url.searchParams.get('connection');
       if (!connection) return sendJson(res, 400, { error: 'connection parametresi gerekli.' });
       try {
-        return sendJson(res, 200, await getSchema(connection));
+        return sendJson(res, 200, await listDatabases(connection));
+      } catch (err) {
+        return sendJson(res, 500, { error: err?.message || String(err) });
+      }
+    }
+
+    if (pathname === '/api/schema' && req.method === 'GET') {
+      const connection = url.searchParams.get('connection');
+      const database = url.searchParams.get('database');
+      if (!connection) return sendJson(res, 400, { error: 'connection parametresi gerekli.' });
+      try {
+        return sendJson(res, 200, await getSchema(connection, database));
       } catch (err) {
         return sendJson(res, 500, { error: err?.message || String(err) });
       }
@@ -195,11 +251,12 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/table' && req.method === 'GET') {
       const connection = url.searchParams.get('connection');
       const table = url.searchParams.get('table');
+      const database = url.searchParams.get('database');
       if (!connection || !table) {
         return sendJson(res, 400, { error: 'connection ve table parametreleri gerekli.' });
       }
       try {
-        return sendJson(res, 200, await getTableDetail(connection, table));
+        return sendJson(res, 200, await getTableDetail(connection, table, database));
       } catch (err) {
         return sendJson(res, 500, { error: err?.message || String(err) });
       }
@@ -207,7 +264,7 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === '/api/schema/refresh' && req.method === 'POST') {
       const body = await readBody(req).catch(() => ({}));
-      clearSchemaCache(body?.connection || null);
+      clearSchemaCache(body?.connection || null, body?.database || null);
       return sendJson(res, 200, { ok: true });
     }
 

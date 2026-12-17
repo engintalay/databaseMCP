@@ -33,10 +33,12 @@ const CACHE_TTL_MS = Number(process.env.DATABASEMCP_SCHEMA_TTL_MS) || 5 * 60 * 1
 /** Örnek veri satır sayısı. */
 const SAMPLE_LIMIT = 20;
 
-/** connection -> { at, data } */
+/** `${connection}::${database}` -> { at, data } */
 const tableCache = new Map();
-/** `${connection}::${table}` -> { at, data } */
+/** `${connection}::${database}::${table}` -> { at, data } */
 const detailCache = new Map();
+/** `${conn.id}::${database}` -> SybaseManager (her VT için ayrı havuz) */
+const managerCache = new Map();
 
 /** schema.yaml yolu (global). */
 function schemaYamlPath() {
@@ -105,18 +107,102 @@ function formatType(typeName, length, prec, scale) {
   return t;
 }
 
-/** Sybase bağlantısı için SybaseManager üretir. */
-async function sybaseManager(conn) {
+/** Sybase bağlantısı için SybaseManager üretir (VT'ye özel, önbellekli). */
+async function sybaseManager(conn, database) {
   const { SybaseManager } = await import('../mcp/db/sybase.mjs');
-  return new SybaseManager([{ ...conn, name: conn.id }]);
+  const dbname = database || conn.dbname;
+  const key = `${conn.id}::${dbname || ''}`;
+  let manager = managerCache.get(key);
+  if (!manager) {
+    manager = new SybaseManager([{ ...conn, dbname, name: conn.id }]);
+    managerCache.set(key, manager);
+  }
+  return manager;
+}
+
+/**
+ * Sybase: sunucudaki veritabanları.
+ * @param {object} conn
+ */
+async function sybaseDatabases(conn) {
+  const db = await sybaseManager(conn, 'master');
+  const r = await db.query(
+    conn.id,
+    `SELECT name, dbid FROM master..sysdatabases ORDER BY name`,
+    0,
+  );
+  const system = new Set(['master', 'model', 'tempdb', 'sybsystemdb', 'sybsystemprocs']);
+  return r.rows.map((row) => {
+    const name = String(row.name).trim();
+    return { name, system: system.has(name) };
+  });
+}
+
+/**
+ * PostgreSQL: sunucudaki veritabanları.
+ * @param {object} conn
+ */
+async function pgDatabases(conn) {
+  const { withClient } = await import('../mcp/db/pg.mjs');
+  return withClient(conn, async (client) => {
+    const { rows } = await client.query(
+      `SELECT datname FROM pg_database WHERE datallowconn ORDER BY datname`,
+    );
+    return rows.map((r) => ({ name: r.datname, system: r.datname === 'postgres' }));
+  });
+}
+
+/**
+ * Bağlantının gerçekten hangi VT'de olduğunu döndürür.
+ * @param {object} conn
+ * @param {string} [database]
+ */
+async function currentDatabase(conn, database) {
+  if (conn.type === 'sybase') {
+    const db = await sybaseManager(conn, database);
+    const r = await db.query(conn.id, 'SELECT db_name() AS db', 0);
+    return r.rows[0] ? String(r.rows[0].db).trim() : null;
+  }
+  const { withClient } = await import('../mcp/db/pg.mjs');
+  return withClient(conn, async (client) => {
+    const { rows } = await client.query('SELECT current_database() AS db');
+    return rows[0]?.db || null;
+  });
+}
+
+/**
+ * Bağlantı için veritabanı listesi.
+ * @param {string} connectionName
+ */
+export async function listDatabases(connectionName) {
+  const { connections } = loadConfig();
+  const raw = connections[connectionName];
+  if (!raw) throw new Error(`Bağlantı bulunamadı: ${connectionName}`);
+  const conn = resolveConnection(raw);
+
+  const databases = conn.type === 'sybase'
+    ? await sybaseDatabases(conn)
+    : await pgDatabases(conn);
+
+  const configured = conn.dbname || null;
+  const current = await currentDatabase(conn, null).catch(() => null);
+
+  return {
+    connection: connectionName,
+    type: conn.type,
+    configured,
+    configuredExists: configured ? databases.some((d) => d.name === configured) : null,
+    current,
+    databases,
+  };
 }
 
 /**
  * Sybase: tablo ve view listesi + yaklaşık satır sayısı.
  * @param {object} conn
  */
-async function sybaseTables(conn) {
-  const db = await sybaseManager(conn);
+async function sybaseTables(conn, database) {
+  const db = await sybaseManager(conn, database);
   const objects = await db.query(
     conn.id,
     `SELECT id, name, type FROM sysobjects
@@ -147,8 +233,8 @@ async function sybaseTables(conn) {
  * @param {object} conn
  * @param {string} table
  */
-async function sybaseTableDetail(conn, table) {
-  const db = await sybaseManager(conn);
+async function sybaseTableDetail(conn, table, database) {
+  const db = await sybaseManager(conn, database);
   const objId = `OBJECT_ID(${sqlStr(table)})`;
 
   // sp_columns tip adını/nullable'ı doğru verir (systypes join'i bazı
@@ -170,6 +256,37 @@ async function sybaseTableDetail(conn, table) {
     0,
   );
 
+  // sp_helpindex indeksin kapsadığı kolonları (index_keys) ve
+  // clustered/unique açıklamasını hazır verir. İndekssiz tabloda hata verebilir.
+  let helpIndex = [];
+  try {
+    const h = await db.query(conn.id, `sp_helpindex ${sqlStr(table)}`, 0);
+    helpIndex = h.rows;
+  } catch {
+    /* indeks yok / sp_helpindex başarısız: sysindexes bilgisiyle devam */
+  }
+  const helpByName = new Map(
+    helpIndex.map((h) => [String(h.index_name || '').trim(), h]),
+  );
+
+  const indexes = idx.rows.map((i) => {
+    const name = String(i.name || '').trim();
+    const h = helpByName.get(name);
+    const desc = String(h?.index_description || '').toLowerCase();
+    const keys = String(h?.index_keys || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return {
+      name,
+      indid: Number(i.indid),
+      keyCount: Number(i.keycnt) || keys.length,
+      unique: desc ? desc.includes('unique') : (Number(i.status) & 2) !== 0,
+      clustered: desc ? /(^|,\s*)clustered/.test(desc) : Number(i.indid) === 1,
+      columns: keys,
+    };
+  });
+
   let sample = { rows: [], columns: [] };
   let sampleError = null;
   try {
@@ -190,13 +307,7 @@ async function sybaseTableDetail(conn, table) {
         position: Number(c.ordinal_position) || colid,
       };
     }),
-    indexes: idx.rows.map((i) => ({
-      name: String(i.name || '').trim(),
-      indid: Number(i.indid),
-      keyCount: Number(i.keycnt) || 0,
-      unique: (Number(i.status) & 2) !== 0,
-      clustered: Number(i.indid) === 1,
-    })),
+    indexes,
     sample: { columns: sample.columns, rows: sample.rows, error: sampleError },
   };
 }
@@ -242,7 +353,18 @@ async function pgTableDetail(conn, table) {
       [table],
     );
     const idx = await client.query(
-      `SELECT indexname, indexdef FROM pg_indexes WHERE tablename = $1 ORDER BY indexname`,
+      `SELECT i.relname AS index_name,
+              ix.indisunique AS is_unique,
+              ix.indisprimary AS is_primary,
+              array_agg(a.attname ORDER BY k.ord) AS columns
+         FROM pg_index ix
+         JOIN pg_class i ON i.oid = ix.indexrelid
+         JOIN pg_class t ON t.oid = ix.indrelid
+         JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
+         JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
+        WHERE t.relname = $1
+        GROUP BY i.relname, ix.indisunique, ix.indisprimary
+        ORDER BY i.relname`,
       [table],
     );
     let sample = { rows: [], columns: [] };
@@ -262,12 +384,13 @@ async function pgTableDetail(conn, table) {
         position: c.ordinal_position,
       })),
       indexes: idx.rows.map((i) => ({
-        name: i.indexname,
+        name: i.index_name,
         indid: null,
-        keyCount: null,
-        unique: /UNIQUE/i.test(i.indexdef),
+        keyCount: i.columns.length,
+        unique: i.is_unique,
         clustered: false,
-        definition: i.indexdef,
+        primary: i.is_primary,
+        columns: i.columns,
       })),
       sample: { columns: sample.columns, rows: sample.rows, error: sampleError },
     };
@@ -280,8 +403,8 @@ async function pgTableDetail(conn, table) {
  * @param {object} conn
  * @returns {Promise<Map<string, Array<{name:string}>>>}
  */
-async function sybaseIdColumns(conn) {
-  const db = await sybaseManager(conn);
+async function sybaseIdColumns(conn, database) {
+  const db = await sybaseManager(conn, database);
   const r = await db.query(
     conn.id,
     `SELECT o.name AS table_name, c.name AS column_name
@@ -388,17 +511,22 @@ function inferredRelations(tables, columnsByTable) {
 /**
  * Bağlantı için tüm şema bilgisini döndürür (önbellekli).
  * @param {string} connectionName
+ * @param {string} [database] - seçili veritabanı (yoksa config'deki dbname)
  */
-export async function getSchema(connectionName) {
-  const cached = tableCache.get(connectionName);
-  if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.data;
-
+export async function getSchema(connectionName, database) {
   const { connections } = loadConfig();
   const raw = connections[connectionName];
   if (!raw) throw new Error(`Bağlantı bulunamadı: ${connectionName}`);
   const conn = resolveConnection(raw);
+  const dbName = database || conn.dbname || null;
 
-  const tables = conn.type === 'sybase' ? await sybaseTables(conn) : await pgTables(conn);
+  const cacheKey = `${connectionName}::${dbName || ''}`;
+  const cached = tableCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.data;
+
+  const tables = conn.type === 'sybase'
+    ? await sybaseTables(conn, dbName)
+    : await pgTables(conn);
 
   const { env, db, doc } = yamlForConnection(connectionName, conn);
   const documented = db?.tables || {};
@@ -412,7 +540,9 @@ export async function getSchema(connectionName) {
 
   // Tahminler için canlı `*_ID` sütunlarını da ekle (tek sorgu).
   try {
-    const live = conn.type === 'sybase' ? await sybaseIdColumns(conn) : await pgIdColumns(conn);
+    const live = conn.type === 'sybase'
+      ? await sybaseIdColumns(conn, dbName)
+      : await pgIdColumns(conn);
     for (const [t, cols] of live) {
       const existing = columnsByTable.get(t) || [];
       const seen = new Set(existing.map((c) => c.name.toUpperCase()));
@@ -428,9 +558,21 @@ export async function getSchema(connectionName) {
   const relations = yamlRelations(db);
   const predictions = inferredRelations(tables, columnsByTable);
 
+  // schema.yaml belirli bir VT için yazılmıştır; seçili VT'de olmayan
+  // tabloların ilişkileri gösterilmez (yanlış VT izlenimi vermemek için).
+  const tableNames = new Set(tables.map((t) => t.name.toUpperCase()));
+  const inDb = (r) => tableNames.has(r.from.toUpperCase()) && tableNames.has(r.to.toUpperCase());
+  const relationsInDb = relations.filter(inDb);
+  const predictionsInDb = predictions.filter(inDb);
+  const missingDocumented = Object.keys(documented).filter(
+    (t) => !tableNames.has(t.toUpperCase()),
+  );
+
   const data = {
     connection: connectionName,
     type: conn.type,
+    database: dbName,
+    currentDatabase: await currentDatabase(conn, dbName).catch(() => null),
     environment: conn.environment || env || null,
     generatedAt: new Date().toISOString(),
     schemaYaml: schemaYamlPath(),
@@ -446,11 +588,12 @@ export async function getSchema(connectionName) {
         primaryKey: def?.primary_key || null,
       };
     }),
-    relations,
-    predictions,
+    relations: relationsInDb,
+    predictions: predictionsInDb,
+    missingDocumented,
   };
 
-  tableCache.set(connectionName, { at: Date.now(), data });
+  tableCache.set(cacheKey, { at: Date.now(), data });
   return data;
 }
 
@@ -458,19 +601,21 @@ export async function getSchema(connectionName) {
  * Tek tablo detayı (kolonlar, indeksler, örnek veri) — önbellekli.
  * @param {string} connectionName
  * @param {string} table
+ * @param {string} [database]
  */
-export async function getTableDetail(connectionName, table) {
-  const key = `${connectionName}::${table}`;
-  const cached = detailCache.get(key);
-  if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.data;
-
+export async function getTableDetail(connectionName, table, database) {
   const { connections } = loadConfig();
   const raw = connections[connectionName];
   if (!raw) throw new Error(`Bağlantı bulunamadı: ${connectionName}`);
   const conn = resolveConnection(raw);
+  const dbName = database || conn.dbname || null;
+
+  const key = `${connectionName}::${dbName || ''}::${table}`;
+  const cached = detailCache.get(key);
+  if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.data;
 
   const detail = conn.type === 'sybase'
-    ? await sybaseTableDetail(conn, table)
+    ? await sybaseTableDetail(conn, table, dbName)
     : await pgTableDetail(conn, table);
 
   const { db } = yamlForConnection(connectionName, conn);
@@ -478,6 +623,7 @@ export async function getTableDetail(connectionName, table) {
 
   const data = {
     connection: connectionName,
+    database: dbName,
     table,
     documented: Boolean(def),
     description: def?.description || null,
@@ -499,14 +645,20 @@ export async function getTableDetail(connectionName, table) {
 }
 
 /** Önbelleği temizler (Yenile düğmesi). */
-export function clearSchemaCache(connectionName) {
+export function clearSchemaCache(connectionName, database) {
   if (!connectionName) {
     tableCache.clear();
     detailCache.clear();
+    managerCache.clear();
     return;
   }
-  tableCache.delete(connectionName);
+  const prefix = `${connectionName}::`;
+  for (const k of tableCache.keys()) {
+    if (k.startsWith(prefix) && (!database || k === `${prefix}${database}`)) tableCache.delete(k);
+  }
   for (const k of detailCache.keys()) {
-    if (k.startsWith(`${connectionName}::`)) detailCache.delete(k);
+    if (k.startsWith(prefix) && (!database || k.startsWith(`${prefix}${database}::`))) {
+      detailCache.delete(k);
+    }
   }
 }

@@ -2,6 +2,8 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const connSel = $('connection');
+  const dbSel = $('database');
+  const dbChip = $('db-chip');
   const statusDot = $('status-dot');
   const statusText = $('status-text');
   const tableList = $('table-list');
@@ -18,6 +20,10 @@
     tab: 'columns',
     filter: '',
     sqlResult: null,
+    database: null,
+    databases: null,
+    connections: [],
+    editing: null,
   };
 
   function setStatus(text, kind) {
@@ -42,11 +48,13 @@
 
   /* ---------------- bağlantılar ---------------- */
 
-  async function loadConnections() {
+  async function loadConnections(preferred) {
     try {
       const res = await fetch('/api/connections');
       const data = await res.json();
       const list = data.connections || [];
+      state.connections = list;
+      const prev = preferred || connSel.value;
       connSel.innerHTML = '';
       if (!list.length) {
         connSel.innerHTML = '<option value="">Bağlantı tanımlı değil</option>';
@@ -60,11 +68,274 @@
         opt.textContent = `${c.name}${env} — ${c.type} ${c.host}:${c.port}`;
         connSel.appendChild(opt);
       }
+      if (prev && list.some((c) => c.name === prev)) connSel.value = prev;
       setStatus('Hazır', 'ok');
-      await loadSchema();
+      await loadDatabases();
     } catch (err) {
       connSel.innerHTML = '<option value="">Bağlantılar yüklenemedi</option>';
       setStatus('Bağlantı listesi alınamadı', 'err');
+    }
+  }
+
+  /* ---------------- erişim yönetimi ---------------- */
+
+  function connFormStatus(text, kind) {
+    const s = $('cf-status');
+    s.textContent = text || '';
+    s.className = 'form-status' + (kind ? ' ' + kind : '');
+  }
+
+  async function openConnections() {
+    openModal('connections-modal');
+    hideConnForm();
+    await refreshConnList();
+  }
+
+  async function refreshConnList() {
+    try {
+      const res = await fetch('/api/connections');
+      const data = await res.json();
+      state.connections = data.connections || [];
+      renderConnections();
+    } catch (err) {
+      $('conn-tbody').innerHTML = '';
+      $('conn-empty').style.display = '';
+      $('conn-empty').textContent = 'Bağlantı listesi alınamadı: ' + (err.message || err);
+    }
+  }
+
+  function renderConnections() {
+    const tbody = $('conn-tbody');
+    tbody.innerHTML = '';
+    const list = state.connections;
+    $('conn-empty').style.display = list.length ? 'none' : '';
+    for (const c of list) {
+      const tr = document.createElement('tr');
+      const td = (text, cls) => {
+        const n = el('td', cls, text);
+        tr.appendChild(n);
+        return n;
+      };
+      td(c.name, 'name');
+      const envTd = document.createElement('td');
+      envTd.appendChild(el('span', 'env-badge ' + (c.environment || ''), c.environment || '—'));
+      tr.appendChild(envTd);
+      td(c.type || '—');
+      td(`${c.host || '—'}:${c.port || '—'}`);
+      td(c.database || '—');
+      td(c.username || '—');
+      td(c.hasPassword ? '••••' : 'yok');
+
+      const act = document.createElement('td');
+      const wrap = el('div', 'conn-actions');
+      const edit = el('button', '', 'Düzenle');
+      edit.addEventListener('click', () => showConnForm(c.name));
+      const test = el('button', '', 'Test');
+      test.addEventListener('click', () => testSaved(c.name, test));
+      const del = el('button', 'danger', 'Sil');
+      del.addEventListener('click', () => removeConnection(c.name));
+      wrap.append(edit, test, del);
+      act.appendChild(wrap);
+      tr.appendChild(act);
+      tbody.appendChild(tr);
+    }
+  }
+
+  function showConnForm(name) {
+    const c = name ? state.connections.find((x) => x.name === name) : null;
+    state.editing = name || null;
+    $('conn-list-wrap').style.display = 'none';
+    $('conn-form').style.display = '';
+    $('cf-name').value = c ? c.name : '';
+    $('cf-env').value = c?.environment || 'test';
+    $('cf-type').value = c?.type || 'sybase';
+    $('cf-host').value = c?.host || '';
+    $('cf-port').value = c?.port || (c?.type === 'pg' ? 5432 : 4300);
+    $('cf-dbname').value = c?.database || '';
+    $('cf-username').value = c?.username || '';
+    $('cf-password').value = '';
+    $('cf-password').placeholder = c?.hasPassword
+      ? 'Değiştirmek için girin (kayıtlı)'
+      : 'Şifre';
+    connFormStatus(c ? `"${c.name}" düzenleniyor` : 'Yeni erişim', '');
+    $('cf-name').focus();
+  }
+
+  function hideConnForm() {
+    state.editing = null;
+    $('conn-form').style.display = 'none';
+    $('conn-list-wrap').style.display = '';
+    connFormStatus('', '');
+  }
+
+  function readConnForm() {
+    return {
+      name: $('cf-name').value.trim(),
+      originalName: state.editing || undefined,
+      environment: $('cf-env').value,
+      type: $('cf-type').value,
+      host: $('cf-host').value.trim(),
+      port: Number($('cf-port').value),
+      dbname: $('cf-dbname').value.trim(),
+      username: $('cf-username').value.trim(),
+      password: $('cf-password').value,
+    };
+  }
+
+  async function saveConnForm(e) {
+    e.preventDefault();
+    const body = readConnForm();
+    const btn = $('cf-save');
+    btn.disabled = true;
+    connFormStatus('Kaydediliyor…', 'busy');
+    try {
+      const res = await fetch('/api/connections', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || 'Kaydedilemedi');
+      hideConnForm();
+      await refreshConnList();
+      await loadConnections(data.connection?.name);
+      setStatus('Erişim kaydedildi', 'ok');
+    } catch (err) {
+      connFormStatus(err.message || String(err), 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function testConnForm() {
+    const body = readConnForm();
+    const btn = $('cf-test');
+    btn.disabled = true;
+    connFormStatus('Test ediliyor…', 'busy');
+    try {
+      const res = await fetch('/api/connections/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || 'Bağlantı başarısız');
+      const server = data.server
+        ? ` · ${String(data.server).split('\n')[0].slice(0, 80)}`
+        : '';
+      connFormStatus(`Bağlantı başarılı (${data.durationMs} ms)${server}`, 'ok');
+    } catch (err) {
+      connFormStatus('Bağlantı hatası: ' + (err.message || String(err)), 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function testSaved(name, btn) {
+    btn.disabled = true;
+    const old = btn.textContent;
+    btn.textContent = '…';
+    try {
+      const res = await fetch('/api/connections/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name }),
+      });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || 'Bağlantı başarısız');
+      btn.textContent = 'OK';
+      setStatus(`"${name}" bağlantısı başarılı (${data.durationMs} ms)`, 'ok');
+    } catch (err) {
+      btn.textContent = 'Hata';
+      setStatus(`"${name}" test hatası: ${err.message || err}`, 'err');
+    } finally {
+      setTimeout(() => {
+        btn.textContent = old;
+        btn.disabled = false;
+      }, 1500);
+    }
+  }
+
+  async function removeConnection(name) {
+    if (!confirm(`"${name}" erişimi silinsin mi?`)) return;
+    try {
+      const res = await fetch(`/api/connections/${encodeURIComponent(name)}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || 'Silinemedi');
+      await refreshConnList();
+      await loadConnections();
+      setStatus(`"${name}" silindi`, 'ok');
+    } catch (err) {
+      setStatus('Silme hatası: ' + (err.message || String(err)), 'err');
+    }
+  }
+
+  /* ---------------- veritabanları ---------------- */
+
+  function dbStorageKey(connection) {
+    return `dbmcp.db.${connection}`;
+  }
+
+  function setDbChip(name, kind, title) {
+    dbChip.textContent = name ? `VT: ${name}` : 'VT: —';
+    dbChip.className = 'db-chip' + (kind ? ' ' + kind : '');
+    dbChip.title = title || 'Sorguların çalıştığı veritabanı';
+  }
+
+  async function loadDatabases() {
+    const connection = connSel.value;
+    if (!connection) return;
+    dbSel.innerHTML = '<option value="">VT yükleniyor…</option>';
+    dbSel.disabled = true;
+    setDbChip(null, null, 'Veritabanı listesi yükleniyor…');
+    try {
+      const res = await fetch(`/api/databases?connection=${encodeURIComponent(connection)}`);
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || 'Veritabanı listesi alınamadı');
+      state.databases = data;
+
+      const list = data.databases || [];
+      dbSel.innerHTML = '';
+      for (const d of list) {
+        const opt = document.createElement('option');
+        opt.value = d.name;
+        opt.textContent = d.system ? `${d.name} (sistem)` : d.name;
+        dbSel.appendChild(opt);
+      }
+
+      // Seçim sırası: kayıtlı tercih -> config dbname -> sunucunun gerçek VT'si -> ilk kullanıcı VT'si
+      const saved = localStorage.getItem(dbStorageKey(connection));
+      const names = new Set(list.map((d) => d.name));
+      let chosen = null;
+      if (saved && names.has(saved)) chosen = saved;
+      else if (data.configured && names.has(data.configured)) chosen = data.configured;
+      else if (data.current && names.has(data.current)) chosen = data.current;
+      else chosen = (list.find((d) => !d.system) || list[0] || {}).name || null;
+
+      if (chosen) dbSel.value = chosen;
+      dbSel.disabled = false;
+
+      if (data.configured && data.configuredExists === false) {
+        setDbChip(
+          chosen,
+          'warn',
+          `Config'deki veritabanı "${data.configured}" bu sunucuda yok. ` +
+            `Gerçek VT: ${data.current || 'bilinmiyor'}. Seçili: ${chosen}`,
+        );
+      } else {
+        setDbChip(chosen, null, `Sorgular "${chosen}" veritabanında çalışır.`);
+      }
+
+      state.database = chosen;
+      await loadSchema();
+    } catch (err) {
+      dbSel.innerHTML = '<option value="">VT listesi alınamadı</option>';
+      dbSel.disabled = false;
+      setDbChip(null, 'err', err.message || String(err));
+      setStatus('Veritabanı listesi alınamadı', 'err');
+      await loadSchema();
     }
   }
 
@@ -73,6 +344,8 @@
   async function loadSchema(force) {
     const connection = connSel.value;
     if (!connection) return;
+    const database = dbSel.value || state.database || null;
+    state.database = database;
     state.schema = null;
     state.selected = null;
     state.detail = null;
@@ -86,18 +359,24 @@
         await fetch('/api/schema/refresh', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ connection }),
+          body: JSON.stringify({ connection, database }),
         });
       }
-      const res = await fetch(`/api/schema?connection=${encodeURIComponent(connection)}`);
+      const qs = new URLSearchParams({ connection });
+      if (database) qs.set('database', database);
+      const res = await fetch(`/api/schema?${qs}`);
       const data = await res.json();
       if (!res.ok || data.error) throw new Error(data.error || 'Şema alınamadı');
       state.schema = data;
       renderSidebar();
       const documented = data.tables.filter((t) => t.documented).length;
+      const missing = (data.missingDocumented || []).length;
       sideMeta.textContent =
-        `${data.tables.length} tablo · ${documented} tanımlı · ` +
-        `${data.relations.length} kesin ilişki · ${data.predictions.length} tahmin`;
+        `${data.database || '—'} · ${data.tables.length} tablo · ${documented} tanımlı · ` +
+        `${data.relations.length} kesin ilişki · ${data.predictions.length} tahmin` +
+        (missing ? ` · schema.yaml'daki ${missing} tablo bu VT'de yok` : '');
+      if (missing) sideMeta.classList.add('warn-text');
+      else sideMeta.classList.remove('warn-text');
       setStatus('Şema hazır', 'ok');
       if (data.tables.length) selectTable(data.tables[0].name);
     } catch (err) {
@@ -159,10 +438,11 @@
     state.detail = null;
     renderTab();
     const connection = connSel.value;
+    const database = state.database || dbSel.value || null;
     try {
-      const res = await fetch(
-        `/api/table?connection=${encodeURIComponent(connection)}&table=${encodeURIComponent(name)}`,
-      );
+      const qs = new URLSearchParams({ connection, table: name });
+      if (database) qs.set('database', database);
+      const res = await fetch(`/api/table?${qs}`);
       const data = await res.json();
       if (!res.ok || data.error) throw new Error(data.error || 'Tablo detayı alınamadı');
       state.detailCache.set(name, data);
@@ -225,6 +505,12 @@
     wrap.appendChild(title);
 
     const kv = el('div', 'kv');
+    if (d.database) {
+      const c = el('span', 'chip');
+      c.appendChild(document.createTextNode('VT: '));
+      c.appendChild(el('b', null, d.database));
+      kv.appendChild(c);
+    }
     if (d.documented) kv.appendChild(el('span', 'chip ok', 'schema.yaml: tanımlı'));
     else kv.appendChild(el('span', 'chip warn', 'schema.yaml: tanımsız (bağımsız)'));
     if (d.primaryKey) {
@@ -284,6 +570,15 @@
   }
 
   function renderColumns(d) {
+    // Kolonun hangi indekslerde yer aldığını indeks tanımlarından türet.
+    const idxByCol = new Map();
+    for (const ix of d.indexes || []) {
+      for (const col of ix.columns || []) {
+        const key = String(col).toUpperCase();
+        if (!idxByCol.has(key)) idxByCol.set(key, []);
+        idxByCol.get(key).push(ix.name);
+      }
+    }
     const rows = d.columns.map((c) => ({
       pos: c.position,
       name: c.name,
@@ -291,6 +586,7 @@
       nullable: c.nullable ? 'YES' : 'NO',
       identity: c.identity ? 'YES' : '',
       pk: d.primaryKey && c.name.toUpperCase() === String(d.primaryKey).toUpperCase() ? 'PK' : '',
+      idx: (idxByCol.get(c.name.toUpperCase()) || []).join(', '),
     }));
     tabBody.appendChild(dataTable(
       [
@@ -300,6 +596,7 @@
         { key: 'nullable', label: 'Nullable' },
         { key: 'identity', label: 'Identity' },
         { key: 'pk', label: 'Anahtar' },
+        { key: 'idx', label: 'İndeks' },
       ],
       rows,
     ));
@@ -312,20 +609,22 @@
     }
     const rows = d.indexes.map((i) => ({
       name: i.name || '(isimsiz)',
-      indid: i.indid,
-      keys: i.keyCount,
+      indid: i.indid ?? '',
+      columns: (i.columns && i.columns.length)
+        ? i.columns.join(', ')
+        : (i.keyCount ?? ''),
       unique: i.unique ? 'YES' : '',
       clustered: i.clustered ? 'YES' : '',
-      def: i.definition || '',
+      primary: i.primary ? 'YES' : '',
     }));
     tabBody.appendChild(dataTable(
       [
         { key: 'name', label: 'İndeks' },
         { key: 'indid', label: 'indid', num: true },
-        { key: 'keys', label: 'Kolon', num: true },
+        { key: 'columns', label: 'Kolonlar' },
         { key: 'unique', label: 'Unique' },
         { key: 'clustered', label: 'Clustered' },
-        { key: 'def', label: 'Tanım' },
+        { key: 'primary', label: 'PK' },
       ],
       rows,
     ));
@@ -531,17 +830,18 @@
 
     const run = async () => {
       const connection = connSel.value;
+      const database = dbSel.value || state.database || null;
       const query = ta.value;
       if (!connection) { setStatus('Önce bir bağlantı seçin', 'err'); return; }
       if (!query.trim()) { setStatus('Sorgu boş', 'err'); return; }
       runBtn.disabled = true;
       setStatus('Çalışıyor…', '');
-      metaEl.textContent = 'Sorgu çalıştırılıyor…';
+      metaEl.textContent = `Sorgu çalıştırılıyor… (VT: ${database || '—'})`;
       try {
         const res = await fetch('/api/query', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ connection, query }),
+          body: JSON.stringify({ connection, database, query }),
         });
         const data = await res.json();
         if (!res.ok || data.success === false) {
@@ -552,7 +852,7 @@
           state.sqlResult = {
             rows: data.rows,
             columns: data.columns,
-            meta: `${data.rowCount} satır · ${data.durationMs} ms · ${data.connection} (${data.type})`,
+            meta: `${data.rowCount} satır · ${data.durationMs} ms · ${data.connection} · VT: ${data.database || '—'} (${data.type})`,
           };
           metaEl.textContent = state.sqlResult.meta;
           setStatus('Tamamlandı', 'ok');
@@ -609,7 +909,15 @@
 
   /* ---------------- olaylar ---------------- */
 
-  connSel.addEventListener('change', () => loadSchema(false));
+  connSel.addEventListener('change', () => loadDatabases());
+  dbSel.addEventListener('change', () => {
+    const connection = connSel.value;
+    const database = dbSel.value;
+    if (connection && database) localStorage.setItem(dbStorageKey(connection), database);
+    state.database = database;
+    setDbChip(database, null, `Sorgular "${database}" veritabanında çalışır.`);
+    loadSchema(false);
+  });
   $('btn-refresh').addEventListener('click', () => loadSchema(true));
   searchEl.addEventListener('input', () => {
     state.filter = searchEl.value;
@@ -632,11 +940,28 @@
   $('btn-about').addEventListener('click', showAbout);
   $('btn-about-close').addEventListener('click', () => closeModal('about-modal'));
 
-  for (const id of ['debug-modal', 'about-modal']) {
+  $('btn-connections').addEventListener('click', openConnections);
+  $('btn-conn-close').addEventListener('click', () => closeModal('connections-modal'));
+  $('btn-conn-new').addEventListener('click', () => showConnForm(null));
+  $('cf-cancel').addEventListener('click', hideConnForm);
+  $('conn-form').addEventListener('submit', saveConnForm);
+  $('cf-test').addEventListener('click', testConnForm);
+  $('cf-type').addEventListener('change', () => {
+    const port = $('cf-port');
+    if (!port.value || port.value === '4300' || port.value === '5432') {
+      port.value = $('cf-type').value === 'pg' ? 5432 : 4300;
+    }
+  });
+
+  for (const id of ['debug-modal', 'about-modal', 'connections-modal']) {
     $(id).addEventListener('click', (e) => { if (e.target === $(id)) closeModal(id); });
   }
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') { closeModal('debug-modal'); closeModal('about-modal'); }
+    if (e.key === 'Escape') {
+      closeModal('debug-modal');
+      closeModal('about-modal');
+      closeModal('connections-modal');
+    }
   });
 
   loadConnections();

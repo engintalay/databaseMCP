@@ -345,10 +345,271 @@ function resolveConnection(conn) {
   return resolved;
 }
 
+/* ------------------------------------------------------------------ *
+ * Bağlantı yazma / silme / test (web arayüzü "Erişimler" ekranı)
+ * ------------------------------------------------------------------ */
+
+/**
+ * Config dosyasını ham JSON olarak okur. Dosya yoksa boş nesne döndürür.
+ * @param {string} configPath
+ * @returns {object}
+ */
+function readRawConfig(configPath) {
+  if (!fs.existsSync(configPath)) return {};
+  const raw = fs.readFileSync(configPath, 'utf8');
+  if (!raw.trim()) return {};
+  const data = JSON.parse(raw);
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error(`config dosyası geçersiz (nesne bekleniyor): ${configPath}`);
+  }
+  return data;
+}
+
+/**
+ * JSON dosyasını atomik olarak yazar (önce .tmp, sonra rename).
+ * @param {string} filePath
+ * @param {object} data
+ */
+function writeJsonAtomic(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, filePath);
+}
+
+/**
+ * Config içinde bir bağlantıyı adıyla arar (yeni ortam şeması + eski düz şema).
+ * @param {object} data
+ * @param {string} name
+ * @returns {{ env: string, conn: object, flat?: boolean }|null}
+ */
+function findConnection(data, name) {
+  for (const env of ['test', 'prod']) {
+    const conn = data?.[env]?.connections?.[name];
+    if (conn) return { env, conn };
+  }
+  const flat = data?.connections?.[name];
+  if (flat) {
+    return { env: flat.environment === 'prod' ? 'prod' : 'test', conn: flat, flat: true };
+  }
+  return null;
+}
+
+/**
+ * Bir bağlantının id'sinin başka bir bağlantıda kullanılıp kullanılmadığını
+ * kontrol eder (şifre kaydını silmeden önce).
+ * @param {object} data
+ * @param {string} id
+ * @param {string} exceptName
+ * @returns {boolean}
+ */
+function idInUse(data, id, exceptName) {
+  const scan = (conns) => {
+    for (const [name, c] of Object.entries(conns || {})) {
+      if (name !== exceptName && c && c.id === id) return true;
+    }
+    return false;
+  };
+  for (const env of ['test', 'prod']) {
+    if (scan(data?.[env]?.connections)) return true;
+  }
+  return scan(data?.connections);
+}
+
+/**
+ * Bağlantı ekler veya günceller. Şifre dbpassword.json'a şifreli yazılır;
+ * config.json'a asla düz metin şifre yazılmaz.
+ *
+ * @param {object} input
+ * @param {string} input.name          bağlantı adı (zorunlu)
+ * @param {string} [input.originalName] yeniden adlandırmada eski ad
+ * @param {'test'|'prod'} [input.environment]
+ * @param {'pg'|'sybase'} input.type
+ * @param {string} input.host
+ * @param {number|string} input.port
+ * @param {string} input.dbname
+ * @param {string} input.username
+ * @param {string} [input.password]    boş bırakılırsa mevcut şifre korunur
+ * @returns {object} kaydedilen bağlantının şifresiz görünümü
+ */
+function saveConnection(input = {}) {
+  const configPath = globalConfigPath();
+  const pwPath = passwordFilePath(configPath);
+  const data = readRawConfig(configPath);
+  const passwords = loadPasswordFile(pwPath);
+
+  const name = String(input.name ?? '').trim();
+  if (!name) throw new Error('Bağlantı adı zorunlu.');
+  if (!/^[A-Za-z0-9_.-]+$/.test(name)) {
+    throw new Error('Bağlantı adı yalnızca harf, rakam, "_", "." ve "-" içerebilir.');
+  }
+
+  const environment = input.environment === 'prod' ? 'prod' : 'test';
+  const type = input.type;
+  if (type !== 'pg' && type !== 'sybase') {
+    throw new Error('Bağlantı tipi "pg" veya "sybase" olmalı.');
+  }
+  const host = String(input.host ?? '').trim();
+  if (!host) throw new Error('Sunucu (host) zorunlu.');
+  const port = Number(input.port);
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    throw new Error('Port geçersiz (1-65535).');
+  }
+  const dbname = String(input.dbname ?? input.database ?? '').trim();
+  if (!dbname) throw new Error('Veritabanı adı (dbname) zorunlu.');
+  const username = String(input.username ?? input.user ?? '').trim();
+  if (!username) throw new Error('Kullanıcı adı (username) zorunlu.');
+
+  const originalName = input.originalName ? String(input.originalName).trim() : name;
+  const existing = findConnection(data, originalName);
+
+  // Aynı ad başka bir kayıtta kullanılıyorsa (ve taşınmıyorsa) reddet.
+  const clash = findConnection(data, name);
+  if (clash && (!existing || clash.conn !== existing.conn)) {
+    throw new Error(`"${name}" adlı bağlantı zaten var.`);
+  }
+
+  const id = existing?.conn?.id || input.id || makeReadableId(environment);
+
+  // Eski kaydı kaldır (ad veya ortam değişmiş olabilir).
+  if (existing) {
+    if (existing.flat) delete data.connections[originalName];
+    else delete data[existing.env].connections[originalName];
+  }
+
+  data[environment] = data[environment] || {};
+  data[environment].connections = data[environment].connections || {};
+  data[environment].connections[name] = {
+    type,
+    id,
+    host,
+    port,
+    dbname,
+    username,
+    environment,
+  };
+
+  const password = typeof input.password === 'string' ? input.password : '';
+  if (password !== '') {
+    passwords[id] = isEncrypted(password) ? password : encrypt(password);
+  }
+
+  writeJsonAtomic(configPath, data);
+  writeJsonAtomic(pwPath, passwords);
+
+  return {
+    name,
+    ...data[environment].connections[name],
+    hasPassword: Object.prototype.hasOwnProperty.call(passwords, id),
+  };
+}
+
+/**
+ * Bağlantıyı siler. Şifresi başka bağlantıda kullanılmıyorsa
+ * dbpassword.json'dan da kaldırılır.
+ * @param {string} name
+ * @returns {{ ok: true, name: string, id: string|null }}
+ */
+function deleteConnection(name) {
+  const configPath = globalConfigPath();
+  const pwPath = passwordFilePath(configPath);
+  const data = readRawConfig(configPath);
+  const passwords = loadPasswordFile(pwPath);
+
+  const found = findConnection(data, name);
+  if (!found) throw new Error(`Bağlantı bulunamadı: ${name}`);
+
+  if (found.flat) delete data.connections[name];
+  else delete data[found.env].connections[name];
+
+  const id = found.conn?.id || null;
+  if (id && !idInUse(data, id, name)) delete passwords[id];
+
+  writeJsonAtomic(configPath, data);
+  writeJsonAtomic(pwPath, passwords);
+
+  return { ok: true, name, id };
+}
+
+/**
+ * Bağlantıyı test eder (gerçek ping). Kayıtlı bir bağlantı adı verilebilir;
+ * form alanları verilirse bunlar kayıtlı değerin üzerine yazar. Şifre boş
+ * bırakılırsa kayıtlı şifre kullanılır.
+ *
+ * @param {object} input
+ * @returns {Promise<{ ok: true, type: string, durationMs: number, server: string|null }>}
+ */
+async function testConnection(input = {}) {
+  let base = {};
+  const lookupName = input.originalName || input.name;
+  if (lookupName) {
+    const { connections } = loadConfig();
+    if (connections[lookupName]) {
+      base = connections[lookupName];
+    } else if (!input.host) {
+      throw new Error(`Bağlantı bulunamadı: ${lookupName}`);
+    }
+  }
+
+  const merged = { ...base };
+  if (input.type) merged.type = input.type;
+  if (input.host) merged.host = input.host;
+  if (input.port) merged.port = Number(input.port);
+  if (input.dbname || input.database) merged.dbname = input.dbname || input.database;
+  if (input.username || input.user) merged.username = input.username || input.user;
+  if (typeof input.password === 'string' && input.password !== '') {
+    merged.password = input.password;
+  }
+
+  const conn = resolveConnection(merged);
+  if (!conn.type) throw new Error('Bağlantı tipi belirtilmedi.');
+  if (!conn.host) throw new Error('Sunucu (host) belirtilmedi.');
+
+  const startedAt = Date.now();
+
+  if (conn.type === 'sybase') {
+    const { SybaseManager } = await import('./mcp/db/sybase.mjs');
+    const name = conn.id || 'test';
+    const db = new SybaseManager([{ ...conn, name }]);
+    // Test için daha kısa zaman aşımı: yanlış şifre/erişilemeyen sunucu
+    // kullanıcıyı 30 sn bekletmesin.
+    db.timeoutMs = Number(process.env.DATABASEMCP_TEST_TIMEOUT_MS) || 10000;
+    const r = await db.query(name, 'SELECT @@version AS version', 1);
+    return {
+      ok: true,
+      type: 'sybase',
+      durationMs: Date.now() - startedAt,
+      server: r?.rows?.[0]?.version || null,
+    };
+  }
+
+  if (conn.type === 'pg') {
+    const { PgManager } = await import('./mcp/db/pg.mjs');
+    const db = new PgManager(conn);
+    await db.connect();
+    try {
+      const r = await db.query('SELECT version() AS version', 1);
+      return {
+        ok: true,
+        type: 'pg',
+        durationMs: Date.now() - startedAt,
+        server: r?.rows?.[0]?.version || null,
+      };
+    } finally {
+      await db.disconnect();
+    }
+  }
+
+  throw new Error(`Desteklenmeyen VT tipi: ${conn.type}`);
+}
+
 export {
   loadConfig,
   resolveConnection,
   globalConfigPath,
   projectConfigPath,
   DEFAULT_CONFIG_PATH,
+  saveConnection,
+  deleteConnection,
+  testConnection,
 };
