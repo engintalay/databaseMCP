@@ -538,29 +538,49 @@ function stripSql(sql) {
 }
 
 /**
- * SQL içindeki JOIN ... ON eşleşmelerinden ilişki çıkarır.
- * Yalnızca `alias.kolon = alias.kolon` biçimi; tablo adları takma adlardan çözülür.
- * Aynı iki tablo arasındaki birden çok eşitlik tek ilişkide `pairs` olarak toplanır.
+ * FROM bölümündeki tabloları ve takma adlarını çıkarır.
+ * Hem `FROM A a JOIN B b ON ...` hem `FROM A a, B b, C c WHERE ...` biçimini destekler.
+ * @param {string} sql yorumları/string'leri temizlenmiş SQL
+ * @returns {Map<string,string>} takma ad / tablo adı -> tablo adı
+ */
+function parseFromTables(sql) {
+  const aliases = new Map();
+  const m = /\bfrom\b([\s\S]*?)(?=\b(?:where|group|order|having|union|intersect|minus|for|limit|offset)\b|$)/i.exec(sql);
+  if (!m) return aliases;
+
+  let clause = m[1];
+  // JOIN modifier'larıyla birlikte virgüle çevir; ON koşullarını at.
+  clause = clause.replace(/\b(?:inner|left|right|full|outer|cross)?\s*(?:outer\s+)?join\b/gi, ',');
+  clause = clause.replace(/\bon\b[^,()]*/gi, '');
+
+  for (const part of clause.split(',')) {
+    const r = /^\s*([A-Za-z_][\w$#]*(?:\.[A-Za-z_][\w$#]*)?)(?:\s+(?:as\s+)?([A-Za-z_][\w$#]*))?/i.exec(part);
+    if (!r) continue;
+    const full = r[1];
+    const table = full.includes('.') ? full.split('.').pop() : full;
+    let alias = r[2];
+    if (alias && SQL_KEYWORDS.has(alias.toLowerCase())) alias = null;
+    aliases.set((alias || table).toUpperCase(), table);
+    aliases.set(table.toUpperCase(), table);
+  }
+  return aliases;
+}
+
+/**
+ * SQL içindeki tablo eşleşmelerinden ilişki çıkarır.
+ * `alias.kolon = alias.kolon` biçimindeki eşitlikler (JOIN ... ON veya WHERE)
+ * kullanılır. Aynı iki tablo arasındaki birden çok eşitlik tek ilişkide
+ * `pairs` olarak toplanır.
  * @param {string} sql
  * @returns {Array<{from:string, to:string, pairs:Array<{from:string,to:string}>}>}
  */
 export function parseJoinRelations(sql) {
   const s = stripSql(sql);
-  const aliases = new Map();
-
-  const tableRe = /\b(?:from|join)\s+([A-Za-z_][\w$#]*(?:\.[A-Za-z_][\w$#]*)?)(?:\s+(?:as\s+)?([A-Za-z_][\w$#]*))?/gi;
-  let m;
-  while ((m = tableRe.exec(s))) {
-    const full = m[1];
-    const table = full.includes('.') ? full.split('.').pop() : full;
-    let alias = m[2];
-    if (alias && SQL_KEYWORDS.has(alias.toLowerCase())) alias = null;
-    aliases.set((alias || table).toUpperCase(), table);
-    aliases.set(table.toUpperCase(), table);
-  }
+  const aliases = parseFromTables(s);
 
   const groups = new Map();
   const eqRe = /\b([A-Za-z_][\w$#]*)\.([A-Za-z_][\w$#]*)\s*=\s*([A-Za-z_][\w$#]*)\.([A-Za-z_][\w$#]*)\b/g;
+  let m;
   while ((m = eqRe.exec(s))) {
     const t1 = aliases.get(m[1].toUpperCase());
     const t2 = aliases.get(m[3].toUpperCase());

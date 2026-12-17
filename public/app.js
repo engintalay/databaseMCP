@@ -25,6 +25,8 @@
     connections: [],
     editing: null,
     editingRelation: null,
+    scanQuery: '',
+    scanResult: null,
   };
 
   function setStatus(text, kind) {
@@ -429,7 +431,7 @@
     for (const n of tableList.querySelectorAll('.titem')) {
       n.classList.toggle('active', n.dataset.table === name);
     }
-    if (state.tab === 'sql') return;
+    if (state.tab === 'sql' || state.tab === 'scan') return;
     await loadDetail(name);
     renderTab();
   }
@@ -477,6 +479,10 @@
     tabBody.classList.toggle('no-pad', state.tab === 'sql');
     if (state.tab === 'sql') {
       renderSql();
+      return;
+    }
+    if (state.tab === 'scan') {
+      renderScanPage();
       return;
     }
     if (!state.selected) {
@@ -973,63 +979,162 @@
     return wrap;
   }
 
-  function relationScanBox() {
-    const wrap = el('div', 'rel-form rel-scan');
+  function renderScanPage() {
+    const wrap = el('div', 'scan-page');
+
+    wrap.appendChild(el('div', 'section-label', 'Sorgudan ilişki tara'));
+    wrap.appendChild(el('div', 'hint',
+      'SQL çalıştırılmaz; yalnızca FROM bölümündeki tablolar ve ' +
+      '"alias.kolon = alias.kolon" eşitlikleri (JOIN ... ON veya WHERE) ayrıştırılır. ' +
+      'Aynı iki tablo arasındaki çoklu eşitlikler tek ilişkide (pairs) toplanır. ' +
+      'Kaydedilenler schema.yaml\'a yazılır; doğrulanmış kayıtlar ezilmez.'));
+
     const ta = document.createElement('textarea');
-    ta.placeholder = 'JOIN içeren SQL yapıştırın; tespit edilen tablo/kolon eşleşmeleri schema.yaml\'a yazılır (source=detected).';
-    ta.setAttribute('aria-label', 'SQL');
+    ta.className = 'scan-sql';
+    ta.value = state.scanQuery || '';
+    ta.placeholder = 'select *\nfrom ANATAKIP a, TAKIBAT b, TKPSATIRLAR c\nwhere a.ANATKPDOSYANO = b.ANATKPDOSYANO\n  and a.ORGOID = b.ORGOID\n  and b.OID = c.TKP_OID';
+    ta.setAttribute('aria-label', 'SQL sorgusu');
+    ta.addEventListener('input', () => { state.scanQuery = ta.value; });
+
     const row = el('div', 'row');
     const conf = el('select');
+    conf.setAttribute('aria-label', 'confidence');
     for (const v of ['medium', 'high', 'low']) {
       const o = document.createElement('option');
       o.value = v; o.textContent = `confidence: ${v}`; conf.appendChild(o);
     }
     const src = el('select');
+    src.setAttribute('aria-label', 'source');
     for (const v of ['detected', 'tentative', 'verified']) {
       const o = document.createElement('option');
       o.value = v; o.textContent = `source: ${v}`; src.appendChild(o);
     }
-    const btn = el('button', 'primary', 'Tara ve Kaydet');
+    const previewBtn = el('button', null, 'Tara (önizle)');
+    const saveBtn = el('button', 'primary', 'Tara ve Kaydet');
     const status = el('span', 'form-status');
     row.appendChild(conf);
     row.appendChild(src);
-    row.appendChild(btn);
+    row.appendChild(previewBtn);
+    row.appendChild(saveBtn);
     row.appendChild(status);
-    const hint = el('div', 'hint',
-      'Sorgu çalıştırılmaz; yalnızca JOIN ... ON eşitlikleri ayrıştırılır. ' +
-      'Aynı tablo çifti için birden çok kolon eşleşmesi tek ilişkide (pairs) toplanır. ' +
-      'Mevcut doğrulanmış kayıtlar ezilmez.');
 
-    btn.addEventListener('click', async () => {
-      btn.disabled = true;
+    const results = el('div', 'scan-results');
+    let lastFound = [];
+    let lastSaved = 0;
+
+    const pairLabel = (r) => (r.pairs || [])
+      .map((p) => (p.to && p.to.toUpperCase() !== String(p.from).toUpperCase()
+        ? `${p.from} → ${p.to}` : p.from))
+      .join(', ');
+
+    function isKnown(r) {
+      return (state.schema?.relations || []).some((x) => {
+        const xp = x.pairs || (x.via ? [{ from: x.via, to: x.toVia || x.via }] : []);
+        if (x.from.toUpperCase() !== String(r.from).toUpperCase()) return false;
+        if (x.to.toUpperCase() !== String(r.to).toUpperCase()) return false;
+        const a = xp.map((p) => `${p.from}>${p.to}`.toUpperCase()).join('&');
+        const b = (r.pairs || []).map((p) => `${p.from}>${p.to}`.toUpperCase()).join('&');
+        return a === b;
+      });
+    }
+
+    async function saveOne(r) {
+      try {
+        await postJson('/api/relations', {
+          connection: connSel.value,
+          from: r.from,
+          to: r.to,
+          pairs: r.pairs,
+          confidence: conf.value,
+          source: src.value,
+          note: 'SQL sorgusundan tarandı.',
+        });
+        status.className = 'form-status ok';
+        status.textContent = `${r.from} → ${r.to} kaydedildi.`;
+        await reloadSchemaKeepSelection();
+        showResults(lastFound, lastSaved);
+      } catch (err) {
+        status.className = 'form-status err';
+        status.textContent = err.message || String(err);
+      }
+    }
+
+    function showResults(found, savedCount) {
+      results.innerHTML = '';
+      lastFound = found || [];
+      lastSaved = savedCount || 0;
+      if (!found.length) {
+        results.appendChild(el('div', 'empty', state.scanResult
+          ? 'Sorguda ilişki bulunamadı.' : 'Sonuç yok.'));
+        return;
+      }
+      results.appendChild(el('div', 'section-label', `Bulunan ilişkiler — ${found.length}${savedCount ? ` (${savedCount} yeni kayıt)` : ''}`));
+      const list = el('div', 'rel-list');
+      for (const r of found) {
+        const item = el('div', 'rel');
+        item.appendChild(el('span', null, r.from));
+        item.appendChild(el('span', 'arrow', '→'));
+        item.appendChild(el('span', null, r.to));
+        item.appendChild(el('span', 'via', `(${pairLabel(r)})`));
+        if (isKnown(r)) item.appendChild(el('span', 'tag verified', 'mevcut'));
+        if (!isKnown(r)) {
+          const b = el('button', 'mini', 'Kaydet');
+          b.addEventListener('click', () => saveOne(r));
+          item.appendChild(b);
+        }
+        list.appendChild(item);
+      }
+      results.appendChild(list);
+    }
+
+    async function run(save) {
+      const q = ta.value.trim();
+      if (!q) {
+        status.className = 'form-status err';
+        status.textContent = 'SQL yapıştırın.';
+        return;
+      }
+      previewBtn.disabled = true;
+      saveBtn.disabled = true;
       status.className = 'form-status busy';
       status.textContent = 'Taranıyor…';
       try {
         const r = await postJson('/api/relations/scan', {
           connection: connSel.value,
-          query: ta.value,
+          query: q,
           confidence: conf.value,
           source: src.value,
+          save,
         });
+        state.scanResult = r;
+        const found = r.found || [];
         const n = (r.saved || []).length;
-        const f = (r.found || []).length;
         status.className = 'form-status ok';
-        status.textContent = f
-          ? `${f} ilişki bulundu, ${n} yeni kayıt yazıldı.`
+        status.textContent = found.length
+          ? `${found.length} ilişki bulundu${save ? `, ${n} yeni kayıt yazıldı` : ''}.`
           : (r.message || 'İlişki bulunamadı.');
-        if (n) await reloadSchemaKeepSelection();
-        else btn.disabled = false;
+        showResults(found, n);
+        if (save && n) await reloadSchemaKeepSelection();
       } catch (err) {
         status.className = 'form-status err';
         status.textContent = err.message || String(err);
-        btn.disabled = false;
+      } finally {
+        previewBtn.disabled = false;
+        saveBtn.disabled = false;
       }
-    });
+    }
+
+    previewBtn.addEventListener('click', () => run(false));
+    saveBtn.addEventListener('click', () => run(true));
 
     wrap.appendChild(ta);
     wrap.appendChild(row);
-    wrap.appendChild(hint);
-    return wrap;
+    wrap.appendChild(results);
+    tabBody.appendChild(wrap);
+
+    if (state.scanResult) {
+      showResults(state.scanResult.found || [], (state.scanResult.saved || []).length);
+    }
   }
 
   function renderRelations(d) {
@@ -1069,9 +1174,6 @@
     const label = state.editingRelation ? 'İlişkiyi düzenle (schema.yaml)' : 'İlişki ekle / güncelle (schema.yaml)';
     tabBody.appendChild(el('div', 'section-label', label));
     tabBody.appendChild(relationForm(d, { original: state.editingRelation || null }));
-
-    tabBody.appendChild(el('div', 'section-label', 'Sorgudan ilişki tara (JOIN)'));
-    tabBody.appendChild(relationScanBox());
   }
 
   function renderSample(d) {
