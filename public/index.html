@@ -6,256 +6,212 @@
 <title>databaseMCP</title>
 <style>
   :root {
-    --bg: #0f1115;
-    --panel: #171a21;
-    --panel-2: #1e222b;
-    --border: #2a2f3a;
-    --text: #e6e9ef;
-    --muted: #9aa3b2;
-    --accent: #4f8cff;
-    --accent-2: #3a6fd8;
-    --ok: #3ecf8e;
-    --err: #ff6b6b;
+    --bg: #0f1115; --panel: #171a21; --panel-2: #1e222b; --border: #2a2f3a;
+    --text: #e6e9ef; --muted: #9aa3b2; --accent: #4f8cff; --accent-2: #3a6fd8;
+    --ok: #3ecf8e; --err: #ff6b6b; --warn: #e0b341;
     --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
   }
   * { box-sizing: border-box; }
   html, body { height: 100%; }
   body {
-    margin: 0;
-    background: var(--bg);
-    color: var(--text);
+    margin: 0; background: var(--bg); color: var(--text);
     font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-    display: flex;
-    flex-direction: column;
+    display: flex; flex-direction: column;
   }
   header {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 10px 16px;
-    background: var(--panel);
-    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 12px; padding: 10px 16px;
+    background: var(--panel); border-bottom: 1px solid var(--border); flex: none;
   }
-  header .logo {
-    font-weight: 700;
-    letter-spacing: .2px;
-  }
+  header .logo { font-weight: 700; letter-spacing: .2px; }
   header .logo span { color: var(--accent); }
   header .spacer { flex: 1; }
   button {
-    font: inherit;
-    color: var(--text);
-    background: var(--panel-2);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 7px 14px;
-    cursor: pointer;
-    transition: background .15s, border-color .15s;
+    font: inherit; color: var(--text); background: var(--panel-2);
+    border: 1px solid var(--border); border-radius: 8px; padding: 7px 14px;
+    cursor: pointer; transition: background .15s, border-color .15s;
   }
   button:hover:not(:disabled) { background: #262b36; border-color: #3a4150; }
   button:disabled { opacity: .5; cursor: not-allowed; }
-  button.primary {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #fff;
-    font-weight: 600;
-  }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
   button.primary:hover:not(:disabled) { background: var(--accent-2); border-color: var(--accent-2); }
-  main {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    padding: 14px 16px;
-    min-height: 0;
+  select, textarea, input[type="search"] {
+    font: inherit; color: var(--text); background: var(--panel-2);
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; outline: none;
   }
-  .toolbar {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-  select, textarea {
-    font: inherit;
-    color: var(--text);
-    background: var(--panel-2);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 8px 10px;
-    outline: none;
-  }
-  select:focus, textarea:focus { border-color: var(--accent); }
-  select { min-width: 240px; }
-  textarea {
-    width: 100%;
-    min-height: 120px;
-    resize: vertical;
-    font-family: var(--mono);
-    font-size: 13px;
-    line-height: 1.55;
-  }
-  .status {
-    font-size: 12.5px;
-    color: var(--muted);
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
+  select:focus, textarea:focus, input[type="search"]:focus { border-color: var(--accent); }
+  select { min-width: 260px; }
+  textarea { width: 100%; min-height: 110px; resize: vertical; font-family: var(--mono); font-size: 13px; line-height: 1.55; }
+  .status { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 8px; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
   .dot.ok { background: var(--ok); }
   .dot.err { background: var(--err); }
-  .results {
-    flex: 1;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    overflow: hidden;
+
+  main.app { flex: 1; display: flex; min-height: 0; }
+  aside.sidebar {
+    width: 320px; flex: none; display: flex; flex-direction: column;
+    border-right: 1px solid var(--border); background: var(--panel); min-height: 0;
   }
-  .results-head {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 12px;
-    border-bottom: 1px solid var(--border);
-    background: var(--panel-2);
-    font-size: 12.5px;
-    color: var(--muted);
+  .sidebar-head { padding: 10px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+  .sidebar-head input { width: 100%; }
+  .side-meta { font-size: 12px; color: var(--muted); }
+  .table-list { flex: 1; overflow: auto; padding: 6px 0 20px; }
+  .group-title {
+    padding: 10px 12px 4px; font-size: 11px; text-transform: uppercase;
+    letter-spacing: .08em; color: var(--muted); position: sticky; top: 0;
+    background: var(--panel); z-index: 1;
   }
-  .results-head .spacer { flex: 1; }
-  .table-wrap { flex: 1; overflow: auto; }
+  .group-title .count { color: #6b7383; }
+  .titem {
+    padding: 6px 12px; cursor: pointer; display: flex; align-items: center; gap: 8px;
+    font-family: var(--mono); font-size: 12.5px; border-left: 2px solid transparent;
+  }
+  .titem:hover { background: #1b1f27; }
+  .titem.active { background: #202634; border-left-color: var(--accent); }
+  .titem .badge { font-size: 10px; padding: 1px 5px; border-radius: 4px; background: #2a2f3a; color: var(--muted); flex: none; }
+  .titem .badge.view { background: #2b2a3a; color: #b9a7ff; }
+  .titem .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .titem .rc { margin-left: auto; color: #6b7383; font-size: 11px; flex: none; }
+
+  section.content { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .tabs {
+    display: flex; align-items: center; gap: 4px; padding: 8px 12px;
+    border-bottom: 1px solid var(--border); background: var(--panel); flex: none; flex-wrap: wrap;
+  }
+  .tabs .spacer { flex: 1; }
+  .tab {
+    background: transparent; border: 1px solid transparent; padding: 6px 12px;
+    border-radius: 7px; color: var(--muted); font-size: 13px;
+  }
+  .tab:hover:not(:disabled) { background: #1e222b; border-color: transparent; }
+  .tab.active { background: var(--panel-2); border-color: var(--border); color: var(--text); font-weight: 600; }
+  .tab.debug { color: #8b93a3; font-size: 12px; }
+  .tab-body { flex: 1; overflow: auto; padding: 14px 16px; min-height: 0; }
+  .tab-body.no-pad { padding: 0; display: flex; flex-direction: column; }
+
+  .panel-title { display: flex; align-items: baseline; gap: 10px; margin: 0 0 4px; }
+  .panel-title h2 { margin: 0; font-size: 17px; font-family: var(--mono); }
+  .panel-title .sub { color: var(--muted); font-size: 12.5px; }
+  .desc { color: #c3cad8; margin: 8px 0 14px; max-width: 900px; }
+  .kv { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+  .chip {
+    font-size: 12px; padding: 3px 9px; border-radius: 999px;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+  }
+  .chip b { color: var(--text); font-weight: 600; }
+  .chip.ok { border-color: #2c5a44; color: #9fe3c2; }
+  .chip.warn { border-color: #5a4a22; color: #e8cf8f; }
+
   table { border-collapse: collapse; width: 100%; font-family: var(--mono); font-size: 12.5px; }
   th, td {
-    text-align: left;
-    padding: 6px 10px;
-    border-bottom: 1px solid var(--border);
-    white-space: nowrap;
-    max-width: 420px;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--border);
+    white-space: nowrap; max-width: 420px; overflow: hidden; text-overflow: ellipsis;
   }
-  th {
-    position: sticky;
-    top: 0;
-    background: #20242e;
-    color: #cfd6e4;
-    font-weight: 600;
-    z-index: 1;
-  }
+  th { position: sticky; top: 0; background: #20242e; color: #cfd6e4; font-weight: 600; z-index: 1; }
   tbody tr:hover { background: #1b1f27; }
   td.null { color: #6b7383; font-style: italic; }
-  .empty {
-    padding: 28px;
-    text-align: center;
-    color: var(--muted);
-  }
+  td.num { text-align: right; }
+  .empty { padding: 28px; text-align: center; color: var(--muted); }
   .error-box {
-    margin: 12px;
-    padding: 12px 14px;
-    border: 1px solid #5a2a2a;
-    background: #2a1717;
-    color: #ffb3b3;
-    border-radius: 8px;
-    font-family: var(--mono);
-    font-size: 12.5px;
-    white-space: pre-wrap;
+    margin: 12px 0; padding: 12px 14px; border: 1px solid #5a2a2a; background: #2a1717;
+    color: #ffb3b3; border-radius: 8px; font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap;
   }
-  /* Modal */
-  .modal-backdrop {
-    position: fixed;
-    inset: 0;
-    background: rgba(0,0,0,.6);
-    display: none;
-    align-items: center;
-    justify-content: center;
-    padding: 24px;
-    z-index: 50;
+  .hint { color: var(--muted); font-size: 12px; }
+
+  .rel-list { display: flex; flex-direction: column; gap: 8px; max-width: 1000px; }
+  .rel {
+    display: flex; align-items: center; gap: 10px; padding: 9px 12px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+    font-family: var(--mono); font-size: 12.5px;
   }
+  .rel .arrow { color: var(--muted); }
+  .rel .via { color: var(--accent); }
+  .rel .note { color: var(--muted); font-family: system-ui, sans-serif; font-size: 12px; margin-left: auto; }
+  .rel.pred { opacity: .62; border-style: dashed; }
+  .rel.pred .via { color: #b9a7ff; }
+  .rel .tag { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: #2a2f3a; color: var(--muted); }
+  .rel .tag.verified { background: #1f3a2e; color: #9fe3c2; }
+  .rel .tag.pred { background: #332f45; color: #c3b6ff; }
+  .section-label { margin: 22px 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); }
+  .section-label.pred { color: #8f86b8; }
+
+  .sql-wrap { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; flex: 1; min-height: 0; }
+  .sql-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .results { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .results-head { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--panel-2); font-size: 12.5px; color: var(--muted); }
+  .results-head .spacer { flex: 1; }
+  .table-wrap { flex: 1; overflow: auto; }
+
+  .graph-wrap { display: flex; flex-direction: column; gap: 10px; }
+  .graph-legend { display: flex; gap: 16px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+  .graph-legend .line { display: inline-block; width: 26px; height: 0; border-top: 2px solid var(--accent); vertical-align: middle; margin-right: 6px; }
+  .graph-legend .line.pred { border-top: 2px dashed #8f86b8; }
+  svg.graph { width: 100%; height: 560px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
+  svg.graph .node rect { fill: #202634; stroke: #3a4150; }
+  svg.graph .node.center rect { fill: #24304a; stroke: var(--accent); }
+  svg.graph .node text { fill: var(--text); font-family: var(--mono); font-size: 11px; }
+  svg.graph .node.pred rect { fill: #1c1a26; stroke: #4a4463; stroke-dasharray: 4 3; }
+  svg.graph .node.pred text { fill: #a99fd0; }
+  svg.graph .edge { stroke: var(--accent); stroke-width: 1.6; fill: none; }
+  svg.graph .edge.pred { stroke: #8f86b8; stroke-dasharray: 5 4; stroke-width: 1.2; opacity: .7; }
+  svg.graph .edge-label { fill: var(--muted); font-family: var(--mono); font-size: 9.5px; }
+
+  .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: none; align-items: center; justify-content: center; padding: 24px; z-index: 50; }
   .modal-backdrop.open { display: flex; }
-  .modal {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    width: min(900px, 100%);
-    max-height: 85vh;
-    display: flex;
-    flex-direction: column;
-    box-shadow: 0 20px 60px rgba(0,0,0,.5);
-  }
-  .modal-head {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 12px 16px;
-    border-bottom: 1px solid var(--border);
-  }
+  .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; width: min(900px, 100%); max-height: 85vh; display: flex; flex-direction: column; box-shadow: 0 20px 60px rgba(0,0,0,.5); }
+  .modal-head { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
   .modal-head h2 { margin: 0; font-size: 15px; }
   .modal-head .spacer { flex: 1; }
   .modal-body { padding: 16px; overflow: auto; }
-  .modal-body pre {
-    margin: 0;
-    font-family: var(--mono);
-    font-size: 12.5px;
-    line-height: 1.55;
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
+  .modal-body pre { margin: 0; font-family: var(--mono); font-size: 12.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
   .about-row { display: flex; gap: 12px; padding: 7px 0; border-bottom: 1px solid var(--border); }
   .about-row:last-child { border-bottom: 0; }
   .about-row .k { width: 130px; color: var(--muted); flex: none; }
   .about-row .v { word-break: break-word; }
   a { color: var(--accent); text-decoration: none; }
   a:hover { text-decoration: underline; }
-  .gh-link {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    padding: 8px 14px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--panel-2);
-    color: var(--text);
-    font-weight: 600;
-  }
+  .gh-link { display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel-2); color: var(--text); font-weight: 600; }
   .gh-link:hover { border-color: var(--accent); text-decoration: none; }
   .gh-link svg { width: 18px; height: 18px; fill: currentColor; }
-  .hint { color: var(--muted); font-size: 12px; }
 </style>
 </head>
 <body>
 <header>
   <div class="logo">database<span>MCP</span></div>
+  <select id="connection" aria-label="Bağlantı seçimi">
+    <option value="">Bağlantı yükleniyor…</option>
+  </select>
+  <button id="btn-refresh" title="Şema önbelleğini temizleyip yeniden yükle">Yenile</button>
+  <span class="status"><span class="dot" id="status-dot"></span><span id="status-text">Hazır</span></span>
   <div class="spacer"></div>
   <button id="btn-debug" title="Son sorgunun ham servis (sürücü) sonucunu göster">Debug</button>
   <button id="btn-about" title="Uygulama bilgisi">Hakkında</button>
 </header>
 
-<main>
-  <div class="toolbar">
-    <select id="connection" aria-label="Bağlantı seçimi">
-      <option value="">Bağlantı yükleniyor…</option>
-    </select>
-    <button class="primary" id="btn-run">Çalıştır</button>
-    <span class="status"><span class="dot" id="status-dot"></span><span id="status-text">Hazır</span></span>
-  </div>
+<main class="app">
+  <aside class="sidebar">
+    <div class="sidebar-head">
+      <input type="search" id="table-search" placeholder="Tablo ara…" autocomplete="off" />
+      <div class="side-meta" id="side-meta">Şema yükleniyor…</div>
+    </div>
+    <div class="table-list" id="table-list"></div>
+  </aside>
 
-  <textarea id="query" spellcheck="false" placeholder="SELECT ...">SELECT 1 AS test</textarea>
-
-  <div class="results">
-    <div class="results-head">
-      <span id="result-meta">Henüz sorgu çalıştırılmadı.</span>
+  <section class="content">
+    <div class="tabs" id="tabs">
+      <button class="tab active" data-tab="columns">Kolonlar</button>
+      <button class="tab" data-tab="indexes">İndeksler</button>
+      <button class="tab" data-tab="relations">İlişkiler</button>
+      <button class="tab" data-tab="sample">Örnek Veri</button>
+      <button class="tab" data-tab="graph">Grafik</button>
       <span class="spacer"></span>
-      <span class="hint">Ctrl+Enter ile çalıştır</span>
+      <button class="tab debug" data-tab="sql" title="Serbest SQL — debug amaçlı">SQL (debug)</button>
     </div>
-    <div class="table-wrap" id="table-wrap">
-      <div class="empty">Sonuçlar burada görünecek.</div>
+    <div class="tab-body" id="tab-body">
+      <div class="empty">Soldan bir tablo seçin.</div>
     </div>
-  </div>
+  </section>
 </main>
 
-<!-- Debug modal -->
 <div class="modal-backdrop" id="debug-modal">
   <div class="modal">
     <div class="modal-head">
@@ -268,7 +224,6 @@
   </div>
 </div>
 
-<!-- About modal -->
 <div class="modal-backdrop" id="about-modal">
   <div class="modal" style="width:min(560px,100%)">
     <div class="modal-head">
@@ -295,210 +250,6 @@
   </div>
 </div>
 
-<script>
-(() => {
-  const $ = (id) => document.getElementById(id);
-  const connSel = $('connection');
-  const queryEl = $('query');
-  const runBtn = $('btn-run');
-  const statusDot = $('status-dot');
-  const statusText = $('status-text');
-  const resultMeta = $('result-meta');
-  const tableWrap = $('table-wrap');
-
-  let lastResult = null;
-
-  function setStatus(text, kind) {
-    statusText.textContent = text;
-    statusDot.className = 'dot' + (kind ? ' ' + kind : '');
-  }
-
-  function openModal(id) { $(id).classList.add('open'); }
-  function closeModal(id) { $(id).classList.remove('open'); }
-
-  async function loadConnections() {
-    try {
-      const res = await fetch('/api/connections');
-      const data = await res.json();
-      const list = data.connections || [];
-      connSel.innerHTML = '';
-      if (!list.length) {
-        connSel.innerHTML = '<option value="">Bağlantı tanımlı değil</option>';
-        return;
-      }
-      for (const c of list) {
-        const opt = document.createElement('option');
-        opt.value = c.name;
-        const env = c.environment ? ` [${c.environment}]` : '';
-        opt.textContent = `${c.name}${env} — ${c.type} ${c.host}:${c.port}`;
-        connSel.appendChild(opt);
-      }
-      setStatus('Hazır', 'ok');
-    } catch (err) {
-      connSel.innerHTML = '<option value="">Bağlantılar yüklenemedi</option>';
-      setStatus('Bağlantı listesi alınamadı', 'err');
-    }
-  }
-
-  function renderTable(rows, columns) {
-    tableWrap.innerHTML = '';
-    if (!rows || !rows.length) {
-      const div = document.createElement('div');
-      div.className = 'empty';
-      div.textContent = 'Sonuç kümesi boş.';
-      tableWrap.appendChild(div);
-      return;
-    }
-    const cols = columns && columns.length ? columns : Object.keys(rows[0]);
-    const table = document.createElement('table');
-    const thead = document.createElement('thead');
-    const trh = document.createElement('tr');
-    for (const c of cols) {
-      const th = document.createElement('th');
-      th.textContent = c;
-      trh.appendChild(th);
-    }
-    thead.appendChild(trh);
-    table.appendChild(thead);
-
-    const tbody = document.createElement('tbody');
-    for (const row of rows) {
-      const tr = document.createElement('tr');
-      for (const c of cols) {
-        const td = document.createElement('td');
-        const v = row[c];
-        if (v === null || v === undefined) {
-          td.textContent = 'NULL';
-          td.className = 'null';
-        } else if (typeof v === 'object') {
-          td.textContent = JSON.stringify(v);
-        } else {
-          td.textContent = String(v);
-        }
-        td.title = td.textContent;
-        tr.appendChild(td);
-      }
-      tbody.appendChild(tr);
-    }
-    table.appendChild(tbody);
-    tableWrap.appendChild(table);
-  }
-
-  function renderError(err) {
-    tableWrap.innerHTML = '';
-    const box = document.createElement('div');
-    box.className = 'error-box';
-    box.textContent = (err && (err.message || err.error)) || String(err);
-    tableWrap.appendChild(box);
-  }
-
-  async function runQuery() {
-    const connection = connSel.value;
-    const query = queryEl.value;
-    if (!connection) { setStatus('Önce bir bağlantı seçin', 'err'); return; }
-    if (!query.trim()) { setStatus('Sorgu boş', 'err'); return; }
-
-    runBtn.disabled = true;
-    setStatus('Çalışıyor…', '');
-    resultMeta.textContent = 'Sorgu çalıştırılıyor…';
-
-    try {
-      const res = await fetch('/api/query', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ connection, query }),
-      });
-      const data = await res.json();
-      lastResult = data;
-
-      if (!res.ok || data.success === false) {
-        renderError(data.error || data);
-        resultMeta.textContent = 'Hata';
-        setStatus('Hata', 'err');
-        return;
-      }
-
-      renderTable(data.rows, data.columns);
-      resultMeta.textContent =
-        `${data.rowCount} satır · ${data.durationMs} ms · ${data.connection} (${data.type})`;
-      setStatus('Tamamlandı', 'ok');
-    } catch (err) {
-      renderError(err);
-      resultMeta.textContent = 'Hata';
-      setStatus('Bağlantı hatası', 'err');
-    } finally {
-      runBtn.disabled = false;
-    }
-  }
-
-  async function showDebug() {
-    openModal('debug-modal');
-    const pre = $('debug-content');
-    pre.textContent = 'Yükleniyor…';
-    try {
-      const res = await fetch('/api/debug/last');
-      const data = await res.json();
-      pre.textContent = JSON.stringify(data, null, 2);
-    } catch (err) {
-      pre.textContent = 'Debug kaydı alınamadı: ' + (err.message || err);
-    }
-  }
-
-  async function showAbout() {
-    openModal('about-modal');
-    try {
-      const res = await fetch('/api/about');
-      const data = await res.json();
-      $('about-name').textContent = data.name || 'databaseMCP';
-      $('about-version').textContent = data.version || '—';
-      $('about-desc').textContent = data.description || '—';
-      $('about-license').textContent = data.license || '—';
-      $('about-node').textContent = data.node || '—';
-      if (data.github) {
-        const a = $('about-github');
-        a.href = data.github;
-        a.lastChild.textContent = ' ' + data.github.replace(/^https?:\/\//, '');
-      }
-    } catch {
-      /* statik bilgiler kalır */
-    }
-  }
-
-  runBtn.addEventListener('click', runQuery);
-  queryEl.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-      e.preventDefault();
-      runQuery();
-    }
-  });
-
-  $('btn-debug').addEventListener('click', showDebug);
-  $('btn-debug-close').addEventListener('click', () => closeModal('debug-modal'));
-  $('btn-debug-copy').addEventListener('click', async () => {
-    try {
-      await navigator.clipboard.writeText($('debug-content').textContent);
-      $('btn-debug-copy').textContent = 'Kopyalandı';
-      setTimeout(() => ($('btn-debug-copy').textContent = 'Kopyala'), 1200);
-    } catch { /* yoksay */ }
-  });
-
-  $('btn-about').addEventListener('click', showAbout);
-  $('btn-about-close').addEventListener('click', () => closeModal('about-modal'));
-
-  for (const id of ['debug-modal', 'about-modal']) {
-    $(id).addEventListener('click', (e) => {
-      if (e.target === $(id)) closeModal(id);
-    });
-  }
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      closeModal('debug-modal');
-      closeModal('about-modal');
-    }
-  });
-
-  loadConnections();
-})();
-</script>
+<script src="/app.js"></script>
 </body>
 </html>

@@ -13,6 +13,7 @@ output/
 
 # Log / geçici
 *.log
+*.bak
 .DS_Store
 
 # Serena (yerel araç durumu)

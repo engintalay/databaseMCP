@@ -65,16 +65,21 @@ fi
 # ---- config dosyaları ------------------------------------------------------
 printf '\n%s%s== Config ==%s\n' "$BOLD" "$CYAN" "$RESET"
 GLOBAL_CONFIG="$HOME/.config/databaseMCP/config.json"
-if [ -f "$GLOBAL_CONFIG" ]; then ok "global: $GLOBAL_CONFIG"; else warn "global config yok: $GLOBAL_CONFIG"; fi
-PROJECT_CONFIG="${DATABASEMCP_CONFIG:-$SCRIPT_DIR/config.json}"
-if [ -f "$PROJECT_CONFIG" ]; then ok "proje: $PROJECT_CONFIG"; else warn "proje config yok: $PROJECT_CONFIG"; fi
+if [ -f "$GLOBAL_CONFIG" ]; then ok "global (tek kaynak): $GLOBAL_CONFIG"; else warn "global config yok: $GLOBAL_CONFIG"; fi
+if [ -n "${DATABASEMCP_CONFIG:-}" ]; then
+  if [ -f "$DATABASEMCP_CONFIG" ]; then
+    warn "proje override (opt-in): $DATABASEMCP_CONFIG"
+  else
+    warn "DATABASEMCP_CONFIG verilmiş ama dosya yok: $DATABASEMCP_CONFIG"
+  fi
+fi
 
 # ---- bağlantılar / ortam grupları ------------------------------------------
 printf '\n%s%s== Bağlantılar ==%s\n' "$BOLD" "$CYAN" "$RESET"
-node -e '
-const config = require("./src/config");
+node --input-type=module -e '
+import { loadConfig } from "./src/config.mjs";
 try {
-  const { connections } = config.loadConfig();
+  const { connections } = loadConfig();
   const byEnv = {};
   for (const name of Object.keys(connections)) {
     const c = connections[name];

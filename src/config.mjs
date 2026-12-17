@@ -1,20 +1,16 @@
 /**
  * Konfigürasyon yönetimi.
  *
- * İki katman desteklenir:
+ * TEK DOĞRULUK KAYNAĞI: GLOBAL (kullanıcı seviyesi) config.
+ *   Varsayılan: $XDG_CONFIG_HOME/databaseMCP/config.json
+ *   (XDG_CONFIG_HOME yoksa ~/.config/databaseMCP/config.json).
+ *   Git'e düşmez; birden fazla araç/proje tarafından paylaşılır.
  *
- *   1. GLOBAL (kullanıcı seviyesi) — paylaşım bağlantıları + şifreler.
- *      Varsayılan: $XDG_CONFIG_HOME/databaseMCP/config.json
- *      (XDG_CONFIG_HOME yoksa ~/.config/databaseMCP/config.json).
- *      Git'e düşmez; birden fazla araç/proje tarafından paylaşılır.
- *
- *   2. PROJE (yerel) — o projeye özel bağlantılar.
- *      Varsayılan: proje kökündeki config.json
- *      (DATABASEMCP_CONFIG ortam değişkeniyle manuel yol verilebilir).
- *
- * Birleştirme: proje bağlantısı, aynı adlı global bağlantının üzerine yazar.
- * Böylece bir bağlantı globalde tanımlı olup projede host/port gibi alanlarla
- * ezilebilir (ör. projeye özel test sunucusu).
+ * Proje (yerel) config artık VARSAYILAN OLARAK OKUNMAZ. Yalnızca
+ * DATABASEMCP_CONFIG ortam değişkeni açıkça verilirse okunur (opt-in) ve
+ * aynı adlı global bağlantıların üzerine yazar. Bu, proje kökünde kalmış
+ * eski/ölü bağlantı tanımlarının (ör. erişilemeyen host) global'i ezmesini
+ * engeller.
  *
  * Şifre koruması (şifreler ayrı dosyada): kullanıcı şifreleri config.json
  * içinde DÜZ METIN ya da "enc:..." olarak YAZILABİLİR; ancak sunucu başladığında
@@ -88,12 +84,17 @@ function globalConfigPath() {
 }
 
 /**
- * Proje (yerel) config dosyasının varsayılan yolunu döndürür.
- * DATABASEMCP_CONFIG ortam değişkeni varsa onu, yoksa proje kökünü kullanır.
- * @returns {string}
+ * Proje (yerel) config dosyasının yolunu döndürür.
+ *
+ * VARSAYILAN: yok (null). Tek doğruluk kaynağı global config'tir
+ * (~/.config/databaseMCP/config.json). Proje config'i yalnızca
+ * DATABASEMCP_CONFIG ortam değişkeni AÇIKÇA verilirse okunur (opt-in).
+ * Böylece proje kökünde kalmış eski/ölü bağlantı tanımları global'i ezmez.
+ *
+ * @returns {string|null}
  */
 function projectConfigPath() {
-  return process.env.DATABASEMCP_CONFIG || DEFAULT_CONFIG_PATH;
+  return process.env.DATABASEMCP_CONFIG || null;
 }
 
 /**
@@ -152,6 +153,10 @@ function loadPasswordFile(pwPath) {
  * @returns {{ connections: object, encrypted: string[], passwordPath: string }}
  */
 function loadFileConnections(configPath) {
+  if (!configPath) {
+    return { connections: {}, encrypted: [], passwordPath: null };
+  }
+
   const pwPath = passwordFilePath(configPath);
 
   if (!fs.existsSync(configPath)) {
@@ -284,12 +289,15 @@ function loadFileConnections(configPath) {
 }
 
 /**
- * Global + proje bağlantılarını birleştirir.
- * Proje bağlantısı aynı isimdeyse global olanın üzerine yazar.
+ * Bağlantıları yükler.
+ *
+ * Varsayılan olarak SADECE global config okunur. Proje config'i yalnızca
+ * DATABASEMCP_CONFIG verilmişse okunur ve aynı adlı global bağlantıları ezer.
+ *
  * @returns {{
  *   connections: object,
  *   globalConfigPath: string,
- *   projectConfigPath: string,
+ *   projectConfigPath: string|null,
  *   encrypted: string[],
  * }}
  */
@@ -300,20 +308,26 @@ function loadConfig() {
   const global = loadFileConnections(gPath);
   const project = loadFileConnections(pPath);
 
-  // Proje, globalin üzerine yazar (aynı adlı bağlantılar projeye göre ezilir).
+  // Proje (yalnızca opt-in) globalin üzerine yazar.
   const connections = { ...global.connections, ...project.connections };
 
   return {
     connections,
     globalConfigPath: gPath,
     projectConfigPath: pPath,
-    configPath: pPath, // geriye uyum
+    configPath: pPath || gPath, // geriye uyum
     encrypted: [...global.encrypted, ...project.encrypted],
   };
 }
 
 /**
  * Şifreli şifreyi çözerek bağlantı nesnesini döndürür.
+ *
+ * Ayrıca sürücülerin beklediği alan adlarını normalize eder:
+ *   - `database` -> `dbname` (Sybase sarmalısı `dbname` bekler)
+ *   - `user`     -> `username`
+ * Böylece config'te tek bir alan adı yeterlidir.
+ *
  * @param {object} conn
  * @returns {object}
  */
@@ -321,6 +335,12 @@ function resolveConnection(conn) {
   const resolved = { ...conn };
   if (typeof resolved.password === 'string' && isEncrypted(resolved.password)) {
     resolved.password = decrypt(resolved.password);
+  }
+  if (!resolved.dbname && resolved.database) {
+    resolved.dbname = resolved.database;
+  }
+  if (!resolved.username && resolved.user) {
+    resolved.username = resolved.user;
   }
   return resolved;
 }

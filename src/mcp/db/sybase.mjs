@@ -15,6 +15,7 @@
 
 import path from 'node:path';
 import fs from 'node:fs';
+import { execFile } from 'node:child_process';
 import SyBase from 'node-sybase';
 import { withNoProxy } from './proxy.mjs';
 
@@ -35,6 +36,38 @@ const JAR_PATH = path.join(
 );
 
 const SYBASE_PORT = 5000;
+
+/**
+ * Sorgu zaman aşımı (ms). Erişilemeyen bir sunucuda Java köprüsü sonsuza kadar
+ * asılı kaldığı için varsayılan olarak 30 sn'de kesilir.
+ * DATABASEMCP_QUERY_TIMEOUT_MS ile değiştirilebilir.
+ */
+const QUERY_TIMEOUT_MS = Number(process.env.DATABASEMCP_QUERY_TIMEOUT_MS) || 30000;
+
+/**
+ * Promise'e zaman aşımı ekler. Zaman aşımında `onTimeout` çağrılır (asılı
+ * process'i temizlemek için) ve hata ile reject edilir.
+ * @param {Promise} promise
+ * @param {number} ms
+ * @param {Function} [onTimeout]
+ * @returns {Promise}
+ */
+function withTimeout(promise, ms, onTimeout) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      try {
+        onTimeout && onTimeout();
+      } catch {
+        /* temizlik hatası yutulur */
+      }
+      reject(new Error(`Sorgu zaman aşımına uğradı (${ms} ms). Sunucu erişilemiyor olabilir.`));
+    }, ms);
+  });
+  // Zaman aşımından sonra gelen geç sonucu yut (unhandled rejection olmasın).
+  promise.catch(() => {});
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 
 /**
  * console çıktısını geçici olarak susturur (MCP stdio kanalını korumak için).
@@ -84,6 +117,28 @@ class SybaseManager {
 
     this.jarPath = JAR_PATH;
     this.sybase = new SyBase(DBInfos);
+    this.timeoutMs = QUERY_TIMEOUT_MS;
+    // Zaman aşımında asılı Java process'ini hedefleyebilmek için bağlantı bilgisi.
+    this.connInfo = new Map(
+      DBInfos.map((c) => [c.name, { host: c.host, port: c.port }]),
+    );
+  }
+
+  /**
+   * Zaman aşımına uğrayan bağlantının asılı Java köprüsünü öldürür ve
+   * havuzu temizler. Böylece sonraki sorgular ölü istemciye takılmaz.
+   * @param {string} name
+   */
+  killHung(name) {
+    const info = this.connInfo.get(name);
+    if (info) {
+      // Java köprüsü komut satırı: java -jar ...JavaSybaseLink.jar <host> <port> ...
+      execFile('pkill', ['-f', `JavaSybaseLink.jar ${info.host} ${info.port}`], () => {});
+    }
+    const pool = this.sybase.DBPools?.[name];
+    if (pool?.pool && typeof pool.pool.clear === 'function') {
+      pool.pool.clear().catch(() => {});
+    }
   }
 
   /** Bağlantı adlarını döndürür. */
@@ -114,7 +169,7 @@ class SybaseManager {
       if (!pool || typeof pool.execute !== 'function') {
         return Promise.reject(new Error(`Sybase bağlantısı bulunamadı: "${name}"`));
       }
-      return pool.execute(sql);
+      return withTimeout(pool.execute(sql), this.timeoutMs, () => this.killHung(name));
     });
   }
 

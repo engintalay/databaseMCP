@@ -8,7 +8,10 @@
  * Uçlar:
  *   GET  /                  -> arayüz (public/index.html)
  *   GET  /api/connections   -> bağlantı listesi
- *   POST /api/query         -> { connection, query } çalıştırır
+ *   GET  /api/schema        -> tablolar + ilişkiler (?connection=X)
+ *   GET  /api/table         -> tablo detayı (?connection=X&table=Y)
+ *   POST /api/schema/refresh-> şema önbelleğini temizler
+ *   POST /api/query         -> { connection, query } çalıştırır (debug)
  *   GET  /api/debug/last    -> son sorgunun ham JSON kaydı
  *   GET  /api/about         -> uygulama bilgisi (sürüm, GitHub)
  *
@@ -20,6 +23,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig, resolveConnection } from '../config.mjs';
+import { getSchema, getTableDetail, clearSchemaCache } from './schema.mjs';
 
 const ROOT = path.join(import.meta.dirname, '..', '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -176,6 +180,35 @@ const server = http.createServer(async (req, res) => {
   try {
     if (pathname === '/api/connections' && req.method === 'GET') {
       return sendJson(res, 200, { connections: listConnections() });
+    }
+
+    if (pathname === '/api/schema' && req.method === 'GET') {
+      const connection = url.searchParams.get('connection');
+      if (!connection) return sendJson(res, 400, { error: 'connection parametresi gerekli.' });
+      try {
+        return sendJson(res, 200, await getSchema(connection));
+      } catch (err) {
+        return sendJson(res, 500, { error: err?.message || String(err) });
+      }
+    }
+
+    if (pathname === '/api/table' && req.method === 'GET') {
+      const connection = url.searchParams.get('connection');
+      const table = url.searchParams.get('table');
+      if (!connection || !table) {
+        return sendJson(res, 400, { error: 'connection ve table parametreleri gerekli.' });
+      }
+      try {
+        return sendJson(res, 200, await getTableDetail(connection, table));
+      } catch (err) {
+        return sendJson(res, 500, { error: err?.message || String(err) });
+      }
+    }
+
+    if (pathname === '/api/schema/refresh' && req.method === 'POST') {
+      const body = await readBody(req).catch(() => ({}));
+      clearSchemaCache(body?.connection || null);
+      return sendJson(res, 200, { ok: true });
     }
 
     if (pathname === '/api/about' && req.method === 'GET') {
