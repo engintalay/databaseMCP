@@ -36,7 +36,7 @@ import {
   testConnection,
 } from '../config.mjs';
 import { getSchema, getTableDetail, clearSchemaCache, listDatabases } from './schema.mjs';
-import { generateSql, buildCustomSql } from './sqlgen.mjs';
+import { generateSql, buildCustomSql, parseSqlAliases, analyzeSybasePlan, analyzePgPlan, suggestForError } from './sqlgen.mjs';
 import { addRelation, deleteRelation, updateRelation, recordDetectedRelations, parseJoinRelations, saveRelations } from './relations.mjs';
 
 const ROOT = path.join(import.meta.dirname, '..', '..');
@@ -445,6 +445,86 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: true, ...result });
       } catch (err) {
         return sendJson(res, 400, { error: err?.message || String(err) });
+      }
+    }
+
+    // Query plan testi: SELECT'i çalıştırmadan planı alır, tarama/indeks analizi yapar.
+    if (pathname === '/api/plan' && req.method === 'POST') {
+      let planSql = '';
+      try {
+        const body = await readBody(req);
+        const connection = String(body?.connection || '').trim();
+        const sql = String(body?.sql || '').trim();
+        planSql = sql;
+        if (!connection) return sendJson(res, 400, { error: 'connection gerekli.' });
+        if (!sql) return sendJson(res, 400, { error: 'sql gerekli.' });
+        if (!/^\s*(--.*\n|\/\*[\s\S]*?\*\/)*\s*(select|with)\b/i.test(sql)) {
+          return sendJson(res, 400, { error: 'Plan testi yalnızca SELECT sorguları için.' });
+        }
+
+        const { connections } = loadConfig();
+        const rawConn = connections[connection];
+        if (!rawConn) return sendJson(res, 400, { error: `Bağlantı bulunamadı: ${connection}` });
+        const conn = resolveConnection(rawConn);
+        const database = body?.database || null;
+
+        let schema = { tables: [] };
+        try { schema = await getSchema(connection, database); } catch { /* meta olmadan devam */ }
+        const rowCountByName = new Map(
+          (schema.tables || []).map((t) => [String(t.name).toUpperCase(), t.rowCount]),
+        );
+
+        const aliases = parseSqlAliases(sql);
+        const refTables = [...new Set([...aliases.values()])].slice(0, 12);
+        const metaByTable = {};
+        for (const t of refTables) {
+          const meta = { rowCount: rowCountByName.get(String(t).toUpperCase()) ?? null, columns: [], indexes: [] };
+          try {
+            const detail = await getTableDetail(connection, t, database);
+            meta.columns = (detail.columns || []).map((c) => c.name);
+            meta.indexes = (detail.indexes || []).map((i) => ({ name: i.name, columns: i.columns || [] }));
+          } catch { /* tablo detayı alınamazsa meta boş kalır */ }
+          metaByTable[t] = meta;
+        }
+
+        let plan = '';
+        if (conn.type === 'sybase') {
+          const { SybaseManager } = await import('../mcp/db/sybase.mjs');
+          const dbName = database || conn.dbname || null;
+          const db = new SybaseManager([{ ...conn, dbname: dbName, name: conn.id }]);
+          try {
+            const r = await db.showPlan(conn.id, sql);
+            plan = r.plan || '';
+          } finally {
+            db.close();
+          }
+          const analysis = analyzeSybasePlan(plan, sql, metaByTable);
+          return sendJson(res, 200, { ok: true, type: 'sybase', plan, analysis });
+        }
+
+        if (conn.type === 'pg') {
+          const { PgManager } = await import('../mcp/db/pg.mjs');
+          const dbName = database || conn.dbname || null;
+          const db = new PgManager({ ...conn, database: dbName });
+          await db.connect();
+          try {
+            const r = await db.query(`EXPLAIN ${sql.replace(/;+\s*$/, '')}`, 0);
+            plan = (r.rows || []).map((row) => row['QUERY PLAN'] ?? Object.values(row)[0] ?? '').join('\n');
+          } finally {
+            await db.disconnect();
+          }
+          const analysis = analyzePgPlan(plan, sql, metaByTable);
+          return sendJson(res, 200, { ok: true, type: 'pg', plan, analysis });
+        }
+
+        return sendJson(res, 400, { error: `Desteklenmeyen VT tipi: ${conn.type}` });
+      } catch (err) {
+        const message = err?.message || String(err);
+        let suggestion = null;
+        try {
+          suggestion = suggestForError(message, planSql);
+        } catch { /* yut */ }
+        return sendJson(res, 200, { ok: false, type: null, plan: '', analysis: null, error: message, suggestion });
       }
     }
 

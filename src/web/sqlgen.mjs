@@ -167,7 +167,178 @@ export function generateSql({
   };
 }
 
-/* ---------------- dinamik (kullanıcı tabloları + kriterleri) ---------------- */
+/* ---------------- query plan analizi + çözüm önerileri ---------------- */
+
+/** SQL'deki tablo takma adlarını çıkarır: {ALIAS: 'TABLO'}. */
+export function parseSqlAliases(sql) {
+  const aliases = new Map();
+  const re = /\b(?:from|join)\s+([A-Za-z_][\w$#]*(?:\.[A-Za-z_][\w$#]*)?)(?:\s+(?:as\s+)?([A-Za-z_][\w$#]*))?/gi;
+  let m;
+  const KW = new Set(['on', 'where', 'left', 'right', 'inner', 'join', 'group', 'order']);
+  while ((m = re.exec(String(sql || '')))) {
+    const table = m[1].includes('.') ? m[1].split('.').pop() : m[1];
+    let alias = m[2];
+    if (alias && KW.has(alias.toLowerCase())) alias = null;
+    aliases.set((alias || table).toUpperCase(), table);
+    aliases.set(table.toUpperCase(), table);
+  }
+  return aliases;
+}
+
+/** WHERE bölümündeki alias.kolon kullanımlarını tablo adına göre toplar. */
+function whereColumnsByTable(sql, aliases) {
+  const out = new Map();
+  const wm = /\bwhere\b([\s\S]*)$/i.exec(String(sql || ''));
+  const text = wm ? wm[1] : String(sql || '');
+  const re = /\b([A-Za-z_][\w$#]*)\.([A-Za-z_][\w$#]*)/g;
+  let m;
+  while ((m = re.exec(text))) {
+    const table = aliases.get(m[1].toUpperCase());
+    if (!table) continue;
+    const k = table.toUpperCase();
+    if (!out.has(k)) out.set(k, []);
+    if (!out.get(k).includes(m[2])) out.get(k).push(m[2]);
+  }
+  return out;
+}
+
+/**
+ * Sybase SHOWPLAN metnini analiz eder: tablo taraması vs indeks erişimi.
+ * @param {string} plan
+ * @param {string} sql
+ * @param {Object<string,{rowCount?:number,columns?:string[],indexes?:Array<{name:string,columns:string[]}>}>} metaByTable
+ * @returns {{ok:boolean, findings:Array<{level:string,table:string,message:string,suggestion?:string}>}}
+ */
+export function analyzeSybasePlan(plan, sql, metaByTable = {}) {
+  const findings = [];
+  const text = String(plan || '');
+  if (!text.trim()) {
+    return {
+      ok: false,
+      findings: [{ level: 'error', table: '', message: 'Plan metni alınamadı (SHOWPLAN boş döndü).', suggestion: 'Sorgunun sözdizimini ve tablo adlarını kontrol edin; köprü mesajları iletemiyorsa plan alınamaz.' }],
+    };
+  }
+  const aliases = parseSqlAliases(sql);
+  const whereCols = whereColumnsByTable(sql, aliases);
+  // İndeks önerisi için JOIN kolonları da dahil (yalnız WHERE değil).
+  const joinCols = new Map();
+  {
+    const reAll = /\b([A-Za-z_][\w$#]*)\.([A-Za-z_][\w$#]*)/g;
+    let mm;
+    while ((mm = reAll.exec(String(sql || '')))) {
+      const t = aliases.get(mm[1].toUpperCase());
+      if (!t) continue;
+      const k = t.toUpperCase();
+      if (!joinCols.has(k)) joinCols.set(k, []);
+      if (!joinCols.get(k).includes(mm[2])) joinCols.get(k).push(mm[2]);
+    }
+  }
+  const metaOf = (t) => metaByTable[t] || metaByTable[String(t).toUpperCase()] || {};
+
+  // Plan satırlarındaki girinti karakterlerini ayıkla: "FROM TABLE\n  TABLO".
+  const cleaned = text
+    .split('\n')
+    .map((l) => l.replace(/^[\s|]+/, ''))
+    .join('\n');
+  const re = /FROM TABLE\s*\n\s*([A-Za-z_][\w$#]*)/g;
+  let m;
+  const seen = new Set();
+  while ((m = re.exec(cleaned))) {
+    const table = m[1];
+    if (/worktable/i.test(table)) continue;
+    const key = table.toUpperCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const seg = cleaned.slice(m.index, m.index + 600);
+    const meta = metaOf(table);
+    const isScan = /Table Scan/i.test(seg);
+    const idxMatch = /Using index\s*'([^']+)'/i.exec(seg) || /Using index\s+([A-Za-z_][\w$#]*)/i.exec(seg);
+    const isIndex = Boolean(idxMatch) || /Index Scan|SEARCH ARGUMENT/i.test(seg);
+    if (isIndex) {
+      findings.push({
+        level: 'ok', table,
+        message: `${table}: indeks erişimi${idxMatch ? ` (${idxMatch[1]})` : ''}.`,
+      });
+    } else if (isScan) {
+      const cols = whereCols.get(key) || [];
+      const idxCols = [...new Set([...cols, ...(joinCols.get(key) || [])])].slice(0, 3);
+      const hasOrg = (meta.columns || []).some((c) => String(c).toUpperCase() === 'ORGOID');
+      const orgFiltered = cols.some((c) => c.toUpperCase() === 'ORGOID');
+      const parts = [];
+      if (idxCols.length) {
+        const ixName = `ix_${table.toLowerCase()}_${idxCols.join('_').toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 24)}`;
+        parts.push(`CREATE INDEX ${ixName} ON ${table} (${idxCols.join(', ')})`);
+      }
+      if (hasOrg && !orgFiltered) parts.push(`WHERE'e ${table}.ORGOID filtresi ekleyin`);
+      if (!idxCols.length) parts.push('kriter kolonlarına indeks oluşturulabilir');
+      const rc = meta.rowCount ? ` (${Number(meta.rowCount).toLocaleString('tr-TR')} satır)` : '';
+      findings.push({
+        level: 'warn', table,
+        message: `${table}${rc}: tam tarama (Table Scan) — indeks kullanılmıyor.`,
+        suggestion: parts.join('; ') || undefined,
+      });
+    } else {
+      findings.push({ level: 'warn', table, message: `${table}: erişim türü planda belirlenemedi.` });
+    }
+  }
+  if (!findings.length) {
+    findings.push({ level: 'warn', table: '', message: 'Planda tablo erişimi bulunamadı.', suggestion: 'Sorgu yalnızca sabit değerler içeriyor olabilir; FROM/JOIN tablolarını kontrol edin.' });
+  }
+  return { ok: findings.every((f) => f.level !== 'warn' && f.level !== 'error'), findings };
+}
+
+/**
+ * PostgreSQL EXPLAIN metnini analiz eder (Seq Scan tespiti).
+ * @param {string} planText
+ * @param {string} sql
+ * @param {object} metaByTable
+ */
+export function analyzePgPlan(planText, sql, metaByTable = {}) {
+  const findings = [];
+  const text = String(planText || '');
+  const re = /Seq Scan on ([A-Za-z_][\w$#]*)/g;
+  let m;
+  const seen = new Set();
+  while ((m = re.exec(text))) {
+    if (seen.has(m[1])) continue;
+    seen.add(m[1]);
+    findings.push({
+      level: 'warn', table: m[1],
+      message: `${m[1]}: Seq Scan (tam tarama).`,
+      suggestion: `Kriter kolonları için indeks oluşturun: CREATE INDEX ON ${m[1]} (kolonlar)`,
+    });
+  }
+  if (!findings.length && text.trim()) {
+    findings.push({ level: 'ok', table: '', message: 'Sıralı tarama (Seq Scan) yok; plan indeks/join odaklı görünüyor.' });
+  }
+  return { ok: findings.every((f) => f.level === 'ok'), findings };
+}
+
+/** Plan/sorgu hatası için duruma göre çözüm önerisi üretir. */
+export function suggestForError(errMsg, sql, metaByTable = {}) {
+  const msg = String(errMsg || '');
+  const aliases = parseSqlAliases(sql);
+  const tableNames = [...new Set([...aliases.values()])];
+  if (/Incorrect syntax/i.test(msg)) {
+    return `Sözdizimi hatası: ${msg} —generated SQL'de virgül/parantez ve Sybase'de ';' kullanılmadığını kontrol edin.`;
+  }
+  if (/Invalid object name|object .* not found|does not exist/i.test(msg) && /relation|table|object/i.test(msg)) {
+    return `Tablo bulunamadı (${tableNames.join(', ') || '?'}): VT seçimini ve tablo adını (ARC_ öneki canlıda yok) kontrol edin.`;
+  }
+  if (/Invalid column name|column .* (does not exist|not found)|Unknown column/i.test(msg)) {
+    return 'Kolon bulunamadı: kriter kolonlarının seçili tabloda var olduğunu tablo detayından kontrol edin.';
+  }
+  if (/Ambiguous|ambiguous/i.test(msg)) {
+    return 'Belirsiz kolon: aynı kolon birden çok tabloda var; kolonları alias ile niteleyin (örn. a.ORGOID).';
+  }
+  if (/Permission|not authorized|denied/i.test(msg)) {
+    return 'Yetki hatası: bağlantı kullanıcısının tabloya SELECT yetkisi yok.';
+  }
+  if (/timeout|timed out|zaman aşımı/i.test(msg)) {
+    return 'Zaman aşımı: sorguyu daraltın (TOP + ORGOID/kriter filtresi), indeksli kolonlarda filtreleyin.';
+  }
+  return `Hata: ${msg} — tablo/VT seçimini ve kriter kolonlarını kontrol edin.`;
+}
 
 const VALID_OPS = new Set(['=', '<>', '>', '<', '>=', '<=', 'LIKE', 'IN', 'IS NULL', 'IS NOT NULL']);
 

@@ -20,19 +20,28 @@ import { withNoProxy } from './proxy.mjs';
 
 // Köprü jar'ının mutlak yolu (manifest Class-Path 'lib/...' jar'ın kendi
 // konumuna göre çözülür, bu yüzden CWD'den bağımsızdır).
-const JAR_PATH = path.join(
-  import.meta.dirname,
-  '..',
-  '..',
-  '..',
-  'node_modules',
-  'node-sybase',
-  'dist',
-  'sybase',
-  'JavaSybaseLink',
-  'dist',
-  'JavaSybaseLink.jar',
-);
+const JAR_PATH = (() => {
+  // Yamalı köprü (SHOWPLAN mesajlarını result set olarak taşır) repoda vendor'lanır;
+  // yoksa node-sybase'ın jar'ına düşülür.
+  const vendor = path.join(
+    import.meta.dirname, '..', '..', '..',
+    'vendor', 'JavaSybaseLink', 'JavaSybaseLink.jar',
+  );
+  if (fs.existsSync(vendor)) return vendor;
+  return path.join(
+    import.meta.dirname,
+    '..',
+    '..',
+    '..',
+    'node_modules',
+    'node-sybase',
+    'dist',
+    'sybase',
+    'JavaSybaseLink',
+    'dist',
+    'JavaSybaseLink.jar',
+  );
+})();
 
 const SYBASE_PORT = 5000;
 
@@ -351,6 +360,72 @@ class SybaseManager {
         this.resetPool(name);
         return await run();
       }
+    });
+  }
+
+  /**
+   * Aynı istemci üzerinde SET SHOWPLAN ON/OFF ile sorgu planını alır.
+   * Plan metni, yamalı köprüde uyarıların result set olarak taşınmasıyla
+   * [{message}] satırları şeklinde döner. Sorgu çalıştırılmaz (optimize edilir).
+   * @param {string} name
+   * @param {string} sql
+   * @returns {Promise<{plan:string, raw:*}>}
+   */
+  showPlan(name, sql) {
+    return quietConsole(async () => {
+      if (!this.has(name)) {
+        throw new Error(`Sybase bağlantısı bulunamadı: "${name}"`);
+      }
+      const holder = {};
+      const run = async () => {
+        const pool = this.sybase.DBPools[name];
+        let client = null;
+        for (let attempt = 0; attempt < 3 && !client; attempt += 1) {
+          const candidate = await pool.pool.acquire();
+          if (isClientAlive(candidate)) client = candidate;
+          else destroyClient(pool, candidate);
+        }
+        if (!client) throw new Error('Sybase: kullanılabilir canlı bağlantı yok (köprü süreci kapalı).');
+        holder.client = client;
+        const q = (s) => new Promise((resolve, reject) => {
+          try {
+            client.query(s, (err, data) => (err ? reject(err) : resolve(data)));
+          } catch (err) {
+            reject(err);
+          }
+        });
+        const clean = String(sql).trim().replace(/;+\s*$/, '');
+        let planData;
+        try {
+          await q('SET SHOWPLAN ON').catch(() => {});
+          planData = await q(clean);
+        } finally {
+          await q('SET SHOWPLAN OFF').catch(() => {});
+          try { pool.pool.release(client); } catch { /* yut */ }
+        }
+        return planData;
+      };
+      // JOIN planları büyük tablolarda optimizer'da uzun sürebilir (örn. ~50 sn).
+      const planTimeout = Math.max(
+        this.timeoutMs,
+        Number(process.env.DATABASEMCP_PLAN_TIMEOUT_MS) || 120000,
+      );
+      const data = await withTimeout(run(), planTimeout, () => this.killHung(name, holder.client));
+      // Plan satırları: birden çok RS gelebilir; message kolonlu olan(lar)ı al,
+      // varsa yalnızca SELECT planını içeren son bloğu döndür.
+      const sets = Array.isArray(data) && Array.isArray(data[0]) ? data : [data];
+      const texts = [];
+      for (const rs of sets) {
+        if (!Array.isArray(rs)) continue;
+        for (const row of rs) {
+          const m = row?.message ?? row?.Message;
+          if (typeof m === 'string') texts.push(m);
+        }
+      }
+      const full = texts.join('');
+      const blocks = full.split(/QUERY PLAN FOR STATEMENT \d+ \(at line \d+\)\.\n/);
+      const selectBlock = [...blocks].reverse().find((b) => /The type of query is SELECT/i.test(b));
+      return { plan: selectBlock ? selectBlock.trim() : full, raw: data };
     });
   }
 

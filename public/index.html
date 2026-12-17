@@ -179,6 +179,13 @@
   .gen-crit select { min-width: 150px; }
   .gen-crit input { flex: 1; min-width: 140px; }
   .gen-crit .arrow { color: var(--muted); font-family: var(--mono); }
+  .plan-panel { display: flex; flex-direction: column; gap: 8px; max-width: 1100px; }
+  .plan-pre { font: 11.5px/1.5 var(--mono); color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow: auto; max-height: 320px; white-space: pre; margin: 0; }
+  .finding { font-size: 12.5px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel-2); }
+  .finding.warn { border-color: #6b5a2a; background: #2e2a1a; }
+  .finding.ok { border-color: #24513d; background: #17281f; }
+  .finding.error { border-color: #6b2a2a; background: #2b1717; }
+  .finding .sugg { color: var(--accent); font-family: var(--mono); font-size: 12px; margin-top: 4px; }
 
   .sql-wrap { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; flex: 1; min-height: 0; }
   .sql-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }

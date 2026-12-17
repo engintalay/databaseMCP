@@ -1499,8 +1499,12 @@
     const actRow = el('div', 'row');
     const gotoBtn = el('button', null, 'SQL sekmesine aktar');
     const copyBtn = el('button', null, 'Kopyala');
+    const planBtn = el('button', null, 'Query Planı Test Et');
+    const planBox = el('div', 'plan-panel');
     actRow.appendChild(gotoBtn);
     actRow.appendChild(copyBtn);
+    actRow.appendChild(planBtn);
+    planBtn.addEventListener('click', () => runPlanTest(ta.value, planBtn, planBox));
 
     genBtn.addEventListener('click', async () => {
       if (!state.genTables.length) {
@@ -1554,7 +1558,56 @@
 
     wrap.appendChild(ta);
     wrap.appendChild(actRow);
+    wrap.appendChild(planBox);
     tabBody.appendChild(wrap);
+  }
+
+  /* -------- query plan testi sonuçları -------- */
+
+  function showPlanResult(box, r) {
+    box.innerHTML = '';
+    box.classList.remove('hidden');
+    if (!r) return;
+    if (r.error) {
+      const eb = el('div', 'error-box', 'Plan hatası: ' + r.error);
+      box.appendChild(eb);
+      if (r.suggestion) box.appendChild(el('div', 'finding warn', 'Öneri: ' + r.suggestion));
+      return;
+    }
+    const findings = r.analysis?.findings || [];
+    for (const f of findings) {
+      const d = el('div', 'finding ' + (f.level || ''));
+      d.appendChild(el('div', null, `${f.level === 'ok' ? '✓' : f.level === 'warn' ? '⚠️' : '✗'} ${f.message}`));
+      if (f.suggestion) {
+        const s = el('div', 'sugg', 'Öneri: ' + f.suggestion);
+        d.appendChild(s);
+      }
+      box.appendChild(d);
+    }
+    if (r.plan) {
+      const pre = el('pre', 'plan-pre', r.plan);
+      box.appendChild(pre);
+    }
+  }
+
+  async function runPlanTest(sql, btn, box) {
+    const q = String(sql || '').trim();
+    if (!q) { showPlanResult(box, { error: 'Önce bir SQL üretin veya yazın.' }); return; }
+    if (btn) btn.disabled = true;
+    box.innerHTML = '';
+    box.appendChild(el('div', 'hint', 'Plan alınıyor…'));
+    try {
+      const r = await postJson('/api/plan', {
+        connection: connSel.value,
+        database: state.database || dbSel.value || null,
+        sql: q,
+      });
+      showPlanResult(box, r);
+    } catch (err) {
+      showPlanResult(box, { error: err.message || String(err) });
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
 
   function renderRelations(d) {
@@ -1739,8 +1792,10 @@
     const wrap = el('div', 'sql-wrap');
     const toolbar = el('div', 'sql-toolbar');
     const runBtn = el('button', 'primary', 'Çalıştır');
+    const planBtn = el('button', null, 'Query Planı Test Et');
     const meta = el('span', 'hint', 'Ctrl+Enter ile çalıştır');
     toolbar.appendChild(runBtn);
+    toolbar.appendChild(planBtn);
     toolbar.appendChild(meta);
     wrap.appendChild(toolbar);
 
@@ -1752,6 +1807,9 @@
     ta.addEventListener('input', () => { state.sqlText = ta.value; });
     wrap.appendChild(ta);
 
+    const planBox = el('div', 'plan-panel');
+    planBtn.addEventListener('click', () => runPlanTest(ta.value, planBtn, planBox));
+
     const results = el('div', 'results');
     const head = el('div', 'results-head');
     const metaEl = el('span', null, state.sqlResult ? state.sqlResult.meta : 'Henüz sorgu çalıştırılmadı.');
@@ -1760,6 +1818,7 @@
     results.appendChild(head);
     const tw = el('div', 'table-wrap');
     results.appendChild(tw);
+    wrap.appendChild(planBox);
     wrap.appendChild(results);
 
     const paint = () => {
