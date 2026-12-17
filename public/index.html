@@ -167,6 +167,18 @@
   .scan-sql { width: 100%; min-height: 220px; font: 12.5px/1.6 var(--mono); color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; outline: none; resize: vertical; }
   .scan-sql:focus { border-color: var(--accent); }
   .scan-results { margin-top: 6px; }
+  .gen-panel { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel-2); max-width: 1100px; }
+  .gen-table-name { font-weight: 600; font-size: 13px; }
+  .gen-filter { width: 100%; font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; outline: none; }
+  .gen-multi { width: 100%; font: 12.5px var(--mono); color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 4px; outline: none; }
+  .gen-multi option { padding: 2px 6px; }
+  .gen-chips { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .gen-chip { display: inline-flex; gap: 6px; align-items: center; font-family: var(--mono); font-size: 12px; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 3px 8px; }
+  .gen-crit { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .gen-crit select, .gen-crit input { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; outline: none; }
+  .gen-crit select { min-width: 150px; }
+  .gen-crit input { flex: 1; min-width: 140px; }
+  .gen-crit .arrow { color: var(--muted); font-family: var(--mono); }
 
   .sql-wrap { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; flex: 1; min-height: 0; }
   .sql-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }

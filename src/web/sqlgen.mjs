@@ -166,3 +166,230 @@ export function generateSql({
     tables: [center, ...[...visited].filter((k) => k !== centerKey)],
   };
 }
+
+/* ---------------- dinamik (kullanıcı tabloları + kriterleri) ---------------- */
+
+const VALID_OPS = new Set(['=', '<>', '>', '<', '>=', '<=', 'LIKE', 'IN', 'IS NULL', 'IS NOT NULL']);
+
+/** Literal değeri SQL string literaline çevirir (tek tırnak kaçışlı). */
+function sqlLiteral(v) {
+  return `'${String(v).replace(/'/g, "''")}'`;
+}
+
+/** Tek kriteri WHERE koşuluna çevirir. */
+function criterionSql(alias, col, op, value) {
+  const o = String(op || '=').toUpperCase();
+  if (o === 'IS NULL' || o === 'IS NOT NULL') return `${alias}.${col} ${o}`;
+  if (o === 'IN') {
+    const vals = String(value || '').split(',').map((s) => s.trim()).filter(Boolean);
+    if (!vals.length) return null;
+    return `${alias}.${col} IN (${vals.map(sqlLiteral).join(', ')})`;
+  }
+  if (value === undefined || value === null || String(value).trim() === '') return null;
+  return `${alias}.${col} ${o} ${sqlLiteral(value)}`;
+}
+
+/**
+ * Seçilen tabloları ilişki grafiğinde birbirine bağlayıp kriterlere göre SQL üretir.
+ * Bağlanamayan tablolar `missing` içinde döner; ara tablolar join olarak eklenir.
+ * @param {object} opts
+ * @param {string[]} opts.tables seçilen tablolar (ilki merkez)
+ * @param {Object<string,Array<{column:string,op?:string,value?:string}>>} [opts.criteria]
+ * @param {Array<object>} [opts.relations] kesin ilişkiler
+ * @param {Array<object>} [opts.predictions] tahminler
+ * @param {Array<object>} [opts.manualRelations] kullanıcı tanımlı ilişkiler (kesin sayılır)
+ * @param {boolean} [opts.includePredictions]
+ * @param {number} [opts.limit]
+ * @param {Object<string,string[]>} [opts.columnsByTable] tablo -> kolon adları
+ * @param {Object<string,Array<{name:string,columns:string[]}>>} [opts.indexesByTable]
+ * @returns {object}
+ */
+export function buildCustomSql({
+  tables,
+  criteria = {},
+  relations = [],
+  predictions = [],
+  manualRelations = [],
+  includePredictions = true,
+  limit = 100,
+  columnsByTable = {},
+  indexesByTable = {},
+} = {}) {
+  const selected = [...new Set((tables || []).map((t) => String(t).trim()).filter(Boolean))];
+  if (!selected.length) throw new Error('En az bir tablo seçin.');
+  if (selected.length > 20) throw new Error('En fazla 20 tablo seçilebilir.');
+
+  const colSet = (name) => new Set(
+    (columnsByTable[name] || columnsByTable[String(name).toUpperCase()] || [])
+      .map((c) => String(c).toUpperCase()),
+  );
+
+  // Grafik kenarları (yön bağımsız gezilebilir).
+  const adjacency = new Map();
+  const addAdj = (from, to, pairs, predicted) => {
+    if (!from || !to || !pairs.length) return;
+    if (String(from).toUpperCase() === String(to).toUpperCase()) return;
+    const k = String(from).toUpperCase();
+    if (!adjacency.has(k)) adjacency.set(k, []);
+    adjacency.get(k).push({ to: String(to), pairs, predicted });
+  };
+  const feed = (list, predicted, forced = false) => {
+    for (const r of list || []) {
+      if (!r?.from || !r?.to) continue;
+      if (!forced && r.targetMissing) continue;
+      const pairs = relPairs(r);
+      if (!pairs.length) continue;
+      addAdj(r.from, r.to, pairs, predicted);
+      addAdj(r.to, r.from, pairs.map((p) => ({ from: p.to, to: p.from })), predicted);
+    }
+  };
+  feed(relations, false);
+  feed(manualRelations, false, true);
+  if (includePredictions) feed(predictions, true);
+  for (const list of adjacency.values()) {
+    list.sort((a, b) => Number(a.predicted) - Number(b.predicted));
+  }
+
+  // En kısa yolu bulur (BFS) — başlangıç kümesinden hedefe.
+  function findPath(sources, target) {
+    const prev = new Map();
+    const q = [];
+    for (const s of sources) {
+      prev.set(s.toUpperCase(), null);
+      q.push(s);
+    }
+    while (q.length) {
+      const cur = q.shift();
+      if (cur.toUpperCase() === target.toUpperCase()) break;
+      for (const e of adjacency.get(cur.toUpperCase()) || []) {
+        const tk = e.to.toUpperCase();
+        if (prev.has(tk)) continue;
+        prev.set(tk, { from: cur, edge: e });
+        q.push(e.to);
+      }
+    }
+    if (!prev.has(target.toUpperCase())) return null;
+    const path = [];
+    let node = target;
+    while (prev.get(node.toUpperCase())) {
+      const step = prev.get(node.toUpperCase());
+      path.unshift({ from: step.from, to: node, pairs: step.edge.pairs, predicted: step.edge.predicted });
+      node = step.from;
+    }
+    return path;
+  }
+
+  const nextAlias = aliasFactory();
+  const aliasByTable = new Map(); // UPPER -> {name, alias, selected}
+  const seed = selected[0];
+  aliasByTable.set(seed.toUpperCase(), { name: seed, alias: 'a', selected: true });
+  const joins = [];
+  const intermediates = [];
+  const missing = [];
+  let predictedCount = 0;
+  let orgoidAuto = 0;
+
+  for (const target of selected.slice(1)) {
+    const sources = [...aliasByTable.values()].map((v) => v.name);
+    const path = findPath(sources, target);
+    if (!path || !path.length) {
+      missing.push(target);
+      continue;
+    }
+    for (const step of path) {
+      const fromKey = step.from.toUpperCase();
+      const toKey = step.to.toUpperCase();
+      if (aliasByTable.has(toKey)) continue;
+      const alias = nextAlias();
+      const isSelected = selected.some((t) => t.toUpperCase() === toKey);
+      aliasByTable.set(toKey, { name: step.to, alias, selected: isSelected });
+      if (!isSelected) intermediates.push(step.to);
+
+      const conds = step.pairs.map((p) => `${aliasByTable.get(fromKey).alias}.${p.from} = ${alias}.${p.to}`);
+      // Ortak ORGOID kolonu varsa org eşitliğini ekle (bu sistemde bölüm bazlı).
+      const fromCols = colSet(step.from);
+      const toCols = colSet(step.to);
+      const hasOrgPair = step.pairs.some((p) => p.from.toUpperCase() === 'ORGOID' || p.to.toUpperCase() === 'ORGOID');
+      if (!hasOrgPair && fromCols.has('ORGOID') && toCols.has('ORGOID')) {
+        conds.push(`${aliasByTable.get(fromKey).alias}.ORGOID = ${alias}.ORGOID`);
+        orgoidAuto += 1;
+      }
+      if (step.predicted) predictedCount += 1;
+      const note = step.predicted ? '  -- tahmin' : (!isSelected ? '  -- ara tablo' : '');
+      joins.push(
+        `LEFT JOIN ${step.to} ${alias}\n       ON ${conds.join('\n       AND ')}${note}`,
+      );
+    }
+  }
+
+  const warnings = [];
+  for (const m of missing) {
+    warnings.push(`Bağlantı kurulamadı: ${m} — grafikte yol bulunamadı, elle ilişki tanımlayın.`);
+  }
+
+  // WHERE kriterleri (yalnız bağlı tablolar için).
+  const whereLines = [];
+  const indexHints = [];
+  const crit = criteria || {};
+  for (const [tableName, aliasInfo] of aliasByTable) {
+    if (!aliasInfo.selected) continue;
+    const rows = crit[aliasInfo.name] || crit[tableName] || [];
+    const validCols = colSet(aliasInfo.name);
+    for (const c of rows || []) {
+      const col = String(c?.column || '').trim();
+      if (!col) continue;
+      if (validCols.size && !validCols.has(col.toUpperCase())) {
+        warnings.push(`Bilinmeyen kolon atlandı: ${aliasInfo.name}.${col}`);
+        continue;
+      }
+      const op = String(c?.op || '=').toUpperCase();
+      if (!VALID_OPS.has(op)) {
+        warnings.push(`Geçersiz operatör atlandı: ${aliasInfo.name}.${col} ${op}`);
+        continue;
+      }
+      const sql = criterionSql(aliasInfo.alias, col, op, c?.value);
+      if (!sql) continue;
+      whereLines.push(sql);
+      const idxs = indexesByTable[aliasInfo.name] || indexesByTable[tableName] || [];
+      for (const idx of idxs) {
+        const cols = (idx.columns || []).map((x) => String(x).toUpperCase());
+        if (cols.includes(col.toUpperCase())) {
+          indexHints.push(
+            `-- indeks ipucu: ${aliasInfo.name}.${col} -> ${idx.name} (${(idx.columns || []).join(', ')})`,
+          );
+        }
+      }
+    }
+  }
+
+  const connectedSelected = selected.filter((t) => aliasByTable.has(t.toUpperCase()) && !missing.includes(t));
+  const orderedAliases = [...aliasByTable.values()];
+  const topN = Number(limit);
+  const top = Number.isFinite(topN) && topN > 0 ? `TOP ${topN} ` : '';
+
+  const lines = [
+    `-- databaseMCP — dinamik SQL (AI kullanılmadı)`,
+    `-- merkez: ${seed}, tablolar: ${connectedSelected.join(', ')}${intermediates.length ? `, ara: ${intermediates.join(', ')}` : ''}`,
+    `-- join: ${joins.length} (tahmin: ${predictedCount})${orgoidAuto ? `, otomatik ORGOID eşitliği: ${orgoidAuto}` : ''}`,
+  ];
+  for (const w of warnings) lines.push(`-- UYARI: ${w}`);
+  lines.push(`SELECT ${top}${orderedAliases.map((v) => `${v.alias}.*`).join('\n       ,')}`);
+  lines.push(`FROM   ${seed} a`);
+  lines.push(...joins);
+  if (indexHints.length) lines.push(...indexHints);
+  lines.push('WHERE  1 = 1');
+  for (const wl of whereLines) lines.push(`  AND ${wl}`);
+
+  return {
+    sql: lines.join('\n'),
+    joins: joins.length,
+    predicted: predictedCount,
+    tables: connectedSelected,
+    intermediates,
+    missing,
+    warnings,
+    aliasByTable: Object.fromEntries(
+      [...aliasByTable.entries()].map(([k, v]) => [v.name, v.alias]),
+    ),
+  };
+}

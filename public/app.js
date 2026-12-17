@@ -29,6 +29,12 @@
     scanResult: null,
     genTable: null,
     genSql: null,
+    genTables: [],
+    genCriteria: {},
+    genDetails: {},
+    genManual: [],
+    genResult: null,
+    genFilter: '',
   };
 
   function setStatus(text, kind) {
@@ -433,7 +439,8 @@
     for (const n of tableList.querySelectorAll('.titem')) {
       n.classList.toggle('active', n.dataset.table === name);
     }
-    if (state.tab === 'sql' || state.tab === 'scan' || state.tab === 'gen') return;
+    if (state.tab === 'gen') { renderTab(); return; }
+    if (state.tab === 'sql' || state.tab === 'scan') return;
     await loadDetail(name);
     renderTab();
   }
@@ -1145,15 +1152,33 @@
 
   /* -------- AI'sız SQL üretimi (ilişki/tahmin grafiğinden) -------- */
 
+  /* -------- AI'sız dinamik SQL üretimi (çoklu tablo + kriter) -------- */
+
+  async function loadGenDetail(table) {
+    if (state.genDetails[table]) return state.genDetails[table];
+    const qs = new URLSearchParams({ connection: connSel.value, table });
+    const database = state.database || dbSel.value || null;
+    if (database) qs.set('database', database);
+    const res = await fetch(`/api/table?${qs}`);
+    const data = await res.json();
+    if (!res.ok || data.error) throw new Error(data.error || 'Tablo detayı alınamadı');
+    const detail = {
+      columns: (data.columns || []).map((c) => c.name),
+      indexes: data.indexes || [],
+    };
+    state.genDetails[table] = detail;
+    return detail;
+  }
+
   function renderGenPage() {
     const wrap = el('div', 'scan-page');
 
-    wrap.appendChild(el('div', 'section-label', 'SQL üret (AI yok — ilişki grafiğinden)'));
+    wrap.appendChild(el('div', 'section-label', 'Dinamik SQL üret (AI yok)'));
     wrap.appendChild(el('div', 'hint',
-      'Sorgu, schema.yaml’daki kesin ilişkiler ve canlı tahminler kullanılarak ' +
-      'sabit kuralla üretilir; LLM/AI çağrılmaz, sorgu çalıştırılmaz. ' +
-      'Merkez tablo olarak yalnızca ilişkisi/tahmini olan tablolar listelenir. ' +
-      'Tahminler varsayılan olarak yorum satırıdır; "tahminleri dahil et" ile aktif join olur.'));
+      'Sorguya dahil edilecek tabloları seçin; sistem ilişki grafiğinde aralarında ' +
+      'bağlantı (ara tablolar dahil) kurmaya çalışır. Bağlantı kurulamazsa uyarı verir ' +
+      've elle ilişki tanımlamanızı ister. Alan bazında kriter girilebilir; indeksli ' +
+      'kolonlarda indeks ipucu üretilen SQL\'e yorum olarak eklenir. Sorgu çalıştırılmaz.'));
 
     const s = state.schema;
     if (!s) {
@@ -1161,81 +1186,291 @@
       return;
     }
 
-    // İlişkisi/tahmini olan tablolar; kesin ilişki sayısı çok olan önce.
-    const degree = new Map();
-    const bump = (r) => {
-      for (const n of [r.from, r.to]) {
-        const k = String(n).toUpperCase();
-        const cur = degree.get(k) || { verified: 0, predicted: 0 };
-        if (r.kind === 'verified') cur.verified += 1; else cur.predicted += 1;
-        degree.set(k, cur);
+    /* --- tablo seçimi --- */
+    const pickPanel = el('div', 'gen-panel');
+    const pickTitle = el('div', 'gen-table-name', `Sorgu tabloları (${state.genTables.length} seçili)`);
+    pickTitle.appendChild(el('span', 'hint', ' — Ctrl/⌘ ile çoklu seçim'));
+    pickPanel.appendChild(pickTitle);
+
+    const filterEl = el('input', 'gen-filter');
+    filterEl.type = 'search';
+    filterEl.placeholder = 'Tablo ara…';
+    filterEl.value = state.genFilter || '';
+    filterEl.setAttribute('aria-label', 'Tablo ara');
+
+    const multi = el('select', 'gen-multi');
+    multi.multiple = true;
+    multi.size = 10;
+    multi.setAttribute('aria-label', 'Tablolar');
+    function fillOptions() {
+      const f = (state.genFilter || '').toUpperCase();
+      multi.innerHTML = '';
+      for (const t of (s.tables || [])) {
+        if (f && !t.name.toUpperCase().includes(f)) continue;
+        const o = document.createElement('option');
+        o.value = t.name;
+        o.textContent = t.name + (t.documented ? '  ✓' : '');
+        if (state.genTables.includes(t.name)) o.selected = true;
+        multi.appendChild(o);
       }
-    };
-    (s.relations || []).forEach(bump);
-    (s.predictions || []).forEach(bump);
-    const candidates = [...degree.entries()]
-      .filter(([k]) => (s.tables || []).some((t) => t.name.toUpperCase() === k))
-      .sort((a, b) => (b[1].verified - a[1].verified) || (b[1].predicted - a[1].predicted));
+    }
+    fillOptions();
+    filterEl.addEventListener('input', () => {
+      state.genFilter = filterEl.value;
+      fillOptions();
+    });
+    multi.addEventListener('change', async () => {
+      state.genTables = [...multi.selectedOptions].map((o) => o.value);
+      state.genSql = null;
+      state.genResult = null;
+      for (const t of state.genTables) {
+        try { await loadGenDetail(t); } catch { /* detay yoksa kriter kolonsuz kalır */ }
+      }
+      renderTab();
+    });
 
+    const chips = el('div', 'gen-chips');
+    for (const t of state.genTables) {
+      const chip = el('span', 'gen-chip');
+      chip.appendChild(document.createTextNode(t));
+      const x = el('button', 'mini', '×');
+      x.title = 'Kaldır';
+      x.addEventListener('click', () => {
+        state.genTables = state.genTables.filter((n) => n !== t);
+        state.genSql = null;
+        state.genResult = null;
+        renderTab();
+      });
+      chip.appendChild(x);
+      chips.appendChild(chip);
+    }
+    if (!state.genTables.length) chips.appendChild(el('span', 'hint', 'Henüz tablo seçilmedi.'));
+
+    pickPanel.appendChild(filterEl);
+    pickPanel.appendChild(multi);
+    pickPanel.appendChild(chips);
+    wrap.appendChild(pickPanel);
+
+    /* --- kriter panelleri --- */
+    const OPS = ['=', '<>', '>', '<', '>=', '<=', 'LIKE', 'IN', 'IS NULL', 'IS NOT NULL'];
+    for (const table of state.genTables) {
+      const detail = state.genDetails[table] || { columns: [], indexes: [] };
+      const panel = el('div', 'gen-panel');
+      const head = el('div', 'gen-table-name', table);
+      if (detail.indexes.length) {
+        head.appendChild(el('span', 'hint',
+          ` · ${detail.indexes.length} indeks: ${detail.indexes.map((i) => i.name).join(', ')}`));
+      }
+      panel.appendChild(head);
+
+      if (!state.genCriteria[table]?.length) {
+        state.genCriteria[table] = [{ column: '', op: '=', value: '' }];
+      }
+      const rows = state.genCriteria[table];
+      rows.forEach((row, idx) => {
+        const r = el('div', 'gen-crit');
+        const colSel = el('select');
+        colSel.setAttribute('aria-label', `${table} kolon`);
+        const empty = document.createElement('option');
+        empty.value = '';
+        empty.textContent = '(kolon seç)';
+        colSel.appendChild(empty);
+        for (const c of detail.columns) {
+          const o = document.createElement('option');
+          o.value = c;
+          o.textContent = c;
+          if (c === row.column) o.selected = true;
+          colSel.appendChild(o);
+        }
+        colSel.addEventListener('change', () => { row.column = colSel.value; });
+
+        const opSel = el('select');
+        opSel.setAttribute('aria-label', 'Operatör');
+        for (const op of OPS) {
+          const o = document.createElement('option');
+          o.value = op;
+          o.textContent = op;
+          if (op === row.op) o.selected = true;
+          opSel.appendChild(o);
+        }
+        opSel.addEventListener('change', () => {
+          row.op = opSel.value;
+          valEl.disabled = opSel.value.startsWith('IS');
+        });
+
+        const valEl = el('input');
+        valEl.type = 'text';
+        valEl.value = row.value || '';
+        valEl.placeholder = row.op === 'IN' ? "değer1, değer2" : 'değer';
+        valEl.disabled = String(row.op || '').startsWith('IS');
+        valEl.setAttribute('aria-label', 'Değer');
+        valEl.addEventListener('input', () => { row.value = valEl.value; });
+
+        const del = el('button', 'mini', '×');
+        del.title = 'Kriteri kaldır';
+        del.addEventListener('click', () => {
+          rows.splice(idx, 1);
+          if (!rows.length) rows.push({ column: '', op: '=', value: '' });
+          renderTab();
+        });
+
+        r.appendChild(colSel);
+        r.appendChild(opSel);
+        r.appendChild(valEl);
+        r.appendChild(del);
+        panel.appendChild(r);
+      });
+
+      const addBtn = el('button', 'mini', '+ kriter');
+      addBtn.addEventListener('click', () => {
+        rows.push({ column: '', op: '=', value: '' });
+        renderTab();
+      });
+      panel.appendChild(addBtn);
+      wrap.appendChild(panel);
+    }
+
+    /* --- elle ilişki (bağlanamayan tablolar için) --- */
+    const relPanel = el('div', 'gen-panel');
+    relPanel.appendChild(el('div', 'gen-table-name', 'Elle ilişki tanımla (bağlantı kurulamazsa)'));
+    if (state.genManual.length) {
+      const list = el('div', 'rel-list');
+      for (const m of state.genManual) {
+        const item = el('div', 'rel');
+        item.appendChild(el('span', null, m.from));
+        item.appendChild(el('span', 'arrow', '→'));
+        item.appendChild(el('span', null, m.to));
+        const lbl = (m.pairs || []).map((p) => (p.to && p.to.toUpperCase() !== String(p.from).toUpperCase() ? `${p.from} → ${p.to}` : p.from)).join(', ');
+        item.appendChild(el('span', 'via', `(${lbl})`));
+        const del = el('button', 'mini', 'Sil');
+        del.addEventListener('click', () => {
+          state.genManual = state.genManual.filter((x) => x !== m);
+          renderTab();
+        });
+        item.appendChild(del);
+        list.appendChild(item);
+      }
+      relPanel.appendChild(list);
+    }
+
+    const mRow = el('div', 'gen-crit');
+    const mFrom = el('select');
+    mFrom.setAttribute('aria-label', 'Kaynak tablo');
+    const mFromCol = el('select');
+    mFromCol.setAttribute('aria-label', 'Kaynak kolon');
+    const mTo = el('select');
+    mTo.setAttribute('aria-label', 'Hedef tablo');
+    const mToCol = el('select');
+    mToCol.setAttribute('aria-label', 'Hedef kolon');
+    async function fillManualCols(tableSel, colSel) {
+      colSel.innerHTML = '';
+      const empty = document.createElement('option');
+      empty.value = '';
+      empty.textContent = '(kolon seç)';
+      colSel.appendChild(empty);
+      const t = tableSel.value;
+      if (!t) return;
+      try {
+        const d = await loadGenDetail(t);
+        for (const c of d.columns) {
+          const o = document.createElement('option');
+          o.value = c;
+          o.textContent = c;
+          colSel.appendChild(o);
+        }
+      } catch { /* tablo detayı alınamazsa boş kalır */ }
+    }
+    for (const t of state.genTables) {
+      for (const sel of [mFrom, mTo]) {
+        const o = document.createElement('option');
+        o.value = t;
+        o.textContent = t;
+        sel.appendChild(o);
+      }
+    }
+    mFrom.addEventListener('change', () => fillManualCols(mFrom, mFromCol));
+    mTo.addEventListener('change', () => fillManualCols(mTo, mToCol));
+    const mAdd = el('button', 'mini', '+ İlişki ekle');
+    const mSaveLabel = el('label', 'hint');
+    const mSave = document.createElement('input');
+    mSave.type = 'checkbox';
+    mSaveLabel.appendChild(mSave);
+    mSaveLabel.appendChild(document.createTextNode(' schema.yaml\'a da kaydet'));
+    const mStatus = el('span', 'form-status');
+    mAdd.addEventListener('click', async () => {
+      const from = mFrom.value;
+      const to = mTo.value;
+      const fc = mFromCol.value;
+      const tc = mToCol.value || fc;
+      if (!from || !to || !fc) {
+        mStatus.className = 'form-status err';
+        mStatus.textContent = 'Kaynak/hedef tablo ve kaynak kolon seçin.';
+        return;
+      }
+      const rel = { from, to, pairs: [{ from: fc, to: tc }] };
+      state.genManual.push(rel);
+      if (mSave.checked) {
+        try {
+          await postJson('/api/relations', {
+            connection: connSel.value,
+            from, to, pairs: rel.pairs,
+            confidence: 'high', source: 'verified',
+            note: 'Dinamik SQL ekranından elle tanımlandı.',
+          });
+          await reloadSchemaKeepSelection();
+        } catch (err) {
+          mStatus.className = 'form-status err';
+          mStatus.textContent = 'schema.yaml kaydı başarısız: ' + (err.message || err);
+        }
+      }
+      renderTab();
+    });
+    mRow.appendChild(mFrom);
+    mRow.appendChild(mFromCol);
+    mRow.appendChild(el('span', 'arrow', '→'));
+    mRow.appendChild(mTo);
+    mRow.appendChild(mToCol);
+    mRow.appendChild(mAdd);
+    mRow.appendChild(mSaveLabel);
+    mRow.appendChild(mStatus);
+    relPanel.appendChild(mRow);
+    relPanel.appendChild(el('div', 'hint', 'Bağlantı kurulamadığında burada iki tabloyu kolonlarıyla eşleştirin; sorgu yeniden üretildiğinde kullanılır.'));
+    wrap.appendChild(relPanel);
+
+    /* --- üretim --- */
     const row = el('div', 'row');
-    const tableSel = el('select');
-    tableSel.setAttribute('aria-label', 'Merkez tablo');
-    for (const [k, deg] of candidates) {
-      const t = (s.tables || []).find((x) => x.name.toUpperCase() === k);
-      const o = document.createElement('option');
-      o.value = t.name;
-      o.textContent = `${t.name}  (kesin ${deg.verified}, tahmin ${deg.predicted})`;
-      tableSel.appendChild(o);
-    }
-    if (state.genTable && candidates.some(([k]) => k === state.genTable.toUpperCase())) {
-      tableSel.value = state.genTable || tableSel.value;
-    } else if (state.selected && degree.has(state.selected.toUpperCase())) {
-      tableSel.value = state.selected;
-    }
-    tableSel.addEventListener('change', () => { state.genTable = tableSel.value; });
-
-    const depthSel = el('select');
-    depthSel.setAttribute('aria-label', 'Derinlik');
-    for (const v of [1, 2, 3]) {
-      const o = document.createElement('option');
-      o.value = String(v);
-      o.textContent = `derinlik ${v}`;
-      if (v === 2) o.selected = true;
-      depthSel.appendChild(o);
-    }
     const limitEl = el('input');
     limitEl.type = 'number';
     limitEl.value = '100';
     limitEl.min = '0';
     limitEl.style.width = '80px';
-    limitEl.setAttribute('aria-label', 'TOP değeri (0 = sınırsız)');
     limitEl.title = 'TOP değeri (0 = sınırsız)';
-
     const predLabel = el('label', 'hint');
     const predChk = document.createElement('input');
     predChk.type = 'checkbox';
+    predChk.checked = true;
     predLabel.appendChild(predChk);
-    predLabel.appendChild(document.createTextNode(' tahminleri dahil et'));
-
-    const genBtn = el('button', 'primary', 'SQL Üret');
+    predLabel.appendChild(document.createTextNode(' tahmin ilişkilerini de kullan'));
+    const genBtn = el('button', 'primary', 'Sorguyu Üret');
     const status = el('span', 'form-status');
-    row.appendChild(tableSel);
-    row.appendChild(depthSel);
     row.appendChild(limitEl);
     row.appendChild(predLabel);
     row.appendChild(genBtn);
     row.appendChild(status);
+    wrap.appendChild(row);
+
+    if (state.genResult?.warnings?.length) {
+      const warn = el('div', 'error-box');
+      warn.innerHTML = state.genResult.warnings.map((w) => `⚠️ ${w}`).join('<br>');
+      wrap.appendChild(warn);
+    }
 
     const ta = document.createElement('textarea');
     ta.className = 'scan-sql';
     ta.spellcheck = false;
     ta.setAttribute('aria-label', 'Üretilen SQL');
     ta.value = state.genSql || '';
-    ta.placeholder = 'Tablo seçip "SQL Üret"e basın.';
-    if (!candidates.length) {
-      ta.placeholder = 'Bu veritabanında ilişkisi/tahmini olan tablo yok.';
-      genBtn.disabled = true;
-    }
+    ta.placeholder = 'Tablo seçip kriter girdikten sonra "Sorguyu Üret"e basın.';
 
     const actRow = el('div', 'row');
     const gotoBtn = el('button', null, 'SQL sekmesine aktar');
@@ -1244,29 +1479,35 @@
     actRow.appendChild(copyBtn);
 
     genBtn.addEventListener('click', async () => {
-      const table = tableSel.value;
-      if (!table) return;
+      if (!state.genTables.length) {
+        status.className = 'form-status err';
+        status.textContent = 'Önce en az bir tablo seçin.';
+        return;
+      }
       genBtn.disabled = true;
       status.className = 'form-status busy';
       status.textContent = 'Üretiliyor…';
       try {
-        const r = await postJson('/api/sqlgen', {
+        const criteria = {};
+        for (const t of state.genTables) {
+          criteria[t] = (state.genCriteria[t] || []).filter((c) => c.column);
+        }
+        const r = await postJson('/api/sqlgen/custom', {
           connection: connSel.value,
           database: state.database || dbSel.value || null,
-          table,
-          depth: Number(depthSel.value),
-          limit: Number(limitEl.value || 0),
+          tables: state.genTables,
+          criteria,
+          manualRelations: state.genManual,
           includePredictions: predChk.checked,
+          limit: Number(limitEl.value || 0),
         });
         state.genSql = r.sql || '';
-        state.genTable = r.table || table;
+        state.genResult = r;
         ta.value = state.genSql;
-        status.className = 'form-status ok';
-        status.textContent = `${r.joins} join (tahmin: ${r.predicted}) · tablolar: ${(r.tables || []).join(', ')}`;
+        renderTab();
       } catch (err) {
         status.className = 'form-status err';
         status.textContent = err.message || String(err);
-      } finally {
         genBtn.disabled = false;
       }
     });
@@ -1287,7 +1528,6 @@
       }
     });
 
-    wrap.appendChild(row);
     wrap.appendChild(ta);
     wrap.appendChild(actRow);
     tabBody.appendChild(wrap);

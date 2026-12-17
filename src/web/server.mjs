@@ -36,7 +36,7 @@ import {
   testConnection,
 } from '../config.mjs';
 import { getSchema, getTableDetail, clearSchemaCache, listDatabases } from './schema.mjs';
-import { generateSql } from './sqlgen.mjs';
+import { generateSql, buildCustomSql } from './sqlgen.mjs';
 import { addRelation, deleteRelation, updateRelation, recordDetectedRelations, parseJoinRelations, saveRelations } from './relations.mjs';
 
 const ROOT = path.join(import.meta.dirname, '..', '..');
@@ -364,6 +364,85 @@ const server = http.createServer(async (req, res) => {
           maxJoins: body?.maxJoins,
         });
         return sendJson(res, 200, { ok: true, ...result, table: canonical });
+      } catch (err) {
+        return sendJson(res, 400, { error: err?.message || String(err) });
+      }
+    }
+
+    // Dinamik SQL: seçilen tabloları grafikte bağlar, kriter + indeks ipuçlarıyla üretir.
+    if (pathname === '/api/sqlgen/custom' && req.method === 'POST') {
+      try {
+        const body = await readBody(req);
+        const connection = String(body?.connection || '').trim();
+        if (!connection) return sendJson(res, 400, { error: 'connection gerekli.' });
+        const rawTables = Array.isArray(body?.tables) ? body.tables : [];
+        if (!rawTables.length) return sendJson(res, 400, { error: 'tables gerekli (en az bir tablo).' });
+
+        const database = body?.database || null;
+        const schema = await getSchema(connection, database);
+        const names = new Map(
+          (schema.tables || []).map((t) => [String(t.name).toUpperCase(), t.name]),
+        );
+        const tables = [];
+        for (const t of rawTables) {
+          const c = names.get(String(t).trim().toUpperCase());
+          if (!c) return sendJson(res, 400, { error: `Tablo bu veritabanında bulunamadı: ${t}` });
+          if (!tables.includes(c)) tables.push(c);
+        }
+        const inDb = (n) => names.has(String(n).toUpperCase());
+        const relations = (schema.relations || []).filter(
+          (r) => inDb(r.from) && inDb(r.to) && !r.targetMissing,
+        );
+        const predictions = (schema.predictions || []).filter(
+          (r) => inDb(r.from) && inDb(r.to),
+        );
+
+        // Seçilen tabloların kolon + indeks bilgisi (kriter doğrulama, ORGOID, indeks ipucu).
+        const columnsByTable = {};
+        const indexesByTable = {};
+        for (const t of tables) {
+          try {
+            const detail = await getTableDetail(connection, t, database);
+            columnsByTable[t] = (detail.columns || []).map((c) => c.name);
+            indexesByTable[t] = (detail.indexes || []).map((i) => ({
+              name: i.name,
+              columns: i.columns || [],
+            }));
+          } catch {
+            columnsByTable[t] = [];
+            indexesByTable[t] = [];
+          }
+        }
+
+        const manualRelations = (Array.isArray(body?.manualRelations) ? body.manualRelations : [])
+          .map((r) => {
+            const from = String(r?.from || '').trim();
+            const to = String(r?.to || '').trim();
+            if (!from || !to) return null;
+            let pairs = [];
+            if (Array.isArray(r.pairs)) {
+              pairs = r.pairs
+                .map((p) => ({ from: String(p?.from || '').trim(), to: String(p?.to || p?.from || '').trim() }))
+                .filter((p) => p.from && p.to);
+            } else if (r.via) {
+              pairs = [{ from: String(r.via), to: String(r.toVia || r.via) }];
+            }
+            return pairs.length ? { from, to, pairs } : null;
+          })
+          .filter(Boolean);
+
+        const result = buildCustomSql({
+          tables,
+          criteria: body?.criteria || {},
+          relations,
+          predictions,
+          manualRelations,
+          includePredictions: body?.includePredictions !== false,
+          limit: body?.limit,
+          columnsByTable,
+          indexesByTable,
+        });
+        return sendJson(res, 200, { ok: true, ...result });
       } catch (err) {
         return sendJson(res, 400, { error: err?.message || String(err) });
       }
