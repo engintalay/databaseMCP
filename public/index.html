@@ -157,6 +157,12 @@
   .rel-form select { min-width: 120px; }
   .rel-form input:focus, .rel-form select:focus { border-color: var(--accent); }
   .rel-form .hint { font-size: 12px; color: var(--muted); }
+  .rel-pairs { display: flex; flex-direction: column; gap: 6px; }
+  .rel-pair { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .rel-pair select { min-width: 160px; flex: 1; }
+  .rel-pair .arrow { color: var(--muted); font-family: var(--mono); }
+  .rel-scan textarea { width: 100%; min-height: 90px; font: 12px/1.5 var(--mono); color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 8px; outline: none; resize: vertical; }
+  .rel-scan textarea:focus { border-color: var(--accent); }
 
   .sql-wrap { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; flex: 1; min-height: 0; }
   .sql-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }

@@ -84,23 +84,69 @@ function yamlScalar(v) {
   return JSON.stringify(s);
 }
 
+/**
+ * İlişkinin kolon çiftlerini normalize eder.
+ * Yeni biçim `pairs: [{from, to}, ...]`; eski biçim `via`/`toVia` tek çift.
+ * @param {object} rel
+ * @returns {Array<{from:string,to:string}>}
+ */
+function relPairs(rel) {
+  if (Array.isArray(rel?.pairs) && rel.pairs.length) {
+    return rel.pairs
+      .map((p) => ({
+        from: String(p?.from || '').trim(),
+        to: String(p?.to || p?.from || '').trim(),
+      }))
+      .filter((p) => p.from);
+  }
+  if (rel?.via) return [{ from: String(rel.via), to: String(rel.toVia || rel.via) }];
+  return [];
+}
+
+/** Kolon çiftlerini tekilleştirme anahtarına çevirir. */
+function pairsKey(pairs) {
+  return pairs.map((p) => `${p.from}>${p.to}`.toUpperCase()).join('&');
+}
+
 /** Tek satırlık ilişki öğesi üretir. */
 function relationLine(rel, indent) {
-  const parts = [
-    `via: ${yamlScalar(rel.via)}`,
-    `to: ${yamlScalar(rel.to)}`,
-  ];
-  // Hedef kolon kaynakla aynı değilse ayrıca yazılır.
-  if (rel.toVia && String(rel.toVia).toUpperCase() !== String(rel.via).toUpperCase()) {
-    parts.push(`toVia: ${yamlScalar(rel.toVia)}`);
+  const pairs = relPairs(rel);
+  const parts = [];
+  if (pairs.length > 1) {
+    // Çoklu kolon: hedef tablo + kolon çiftleri listesi.
+    parts.push(`to: ${yamlScalar(rel.to)}`);
+    const inner = pairs
+      .map((p) => `{from: ${yamlScalar(p.from)}, to: ${yamlScalar(p.to)}}`)
+      .join(', ');
+    parts.push(`pairs: [${inner}]`);
+  } else {
+    const p = pairs[0] || { from: rel.via, to: rel.toVia || rel.via };
+    parts.push(`via: ${yamlScalar(p.from)}`);
+    parts.push(`to: ${yamlScalar(rel.to)}`);
+    // Hedef kolon kaynakla aynı değilse ayrıca yazılır.
+    if (p.to && String(p.to).toUpperCase() !== String(p.from).toUpperCase()) {
+      parts.push(`toVia: ${yamlScalar(p.to)}`);
+    }
   }
   parts.push(`confidence: ${rel.confidence}`, `source: ${rel.source}`);
   if (rel.note) parts.push(`note: ${JSON.stringify(rel.note)}`);
   return `${' '.repeat(indent)}- {${parts.join(', ')}}`;
 }
 
-/** Bir ilişki öğesinin metninden via/to/toVia çıkarır. */
+/** `pairs: [{from: X, to: Y}, ...]` metnini çözer. */
+function parsePairs(text) {
+  const m = /\bpairs:\s*\[([^\]]*)\]/i.exec(text);
+  if (!m) return null;
+  const out = [];
+  const re = /\{\s*from:\s*["']?([^"',}\s]+)["']?\s*,\s*to:\s*["']?([^"',}\s]+)["']?\s*\}/gi;
+  let x;
+  while ((x = re.exec(m[1]))) out.push({ from: x[1], to: x[2] });
+  return out.length ? out : null;
+}
+
+/** Bir ilişki öğesinin metninden via/to/toVia/pairs çıkarır. */
 function parseItem(text) {
+  const pairs = parsePairs(text);
   const via = /\bvia:\s*["']?([^"',}\s]+)/i.exec(text);
   const to = /\bto:\s*["']?([^"',}\s]+)/i.exec(text);
   const toVia = /\btoVia:\s*["']?([^"',}\s]+)/i.exec(text);
@@ -110,6 +156,7 @@ function parseItem(text) {
     via: via ? via[1] : null,
     to: to ? to[1] : null,
     toVia: toVia ? toVia[1] : null,
+    pairs,
     source: source ? source[1] : null,
     confidence: confidence ? confidence[1] : null,
   };
@@ -220,14 +267,14 @@ export function applyRelationToYaml(text, rel) {
   }
 
   const items = listItems(lines, relBlock);
+  const incomingPairs = relPairs(rel);
   const same = items.find((it) => {
     const p = parseItem(it.text);
-    if (!p.via || !p.to) return false;
-    const pToVia = p.toVia || p.via;
-    const rToVia = rel.toVia || rel.via;
-    return p.via.toUpperCase() === String(rel.via).toUpperCase()
-      && p.to.toUpperCase() === String(rel.to).toUpperCase()
-      && pToVia.toUpperCase() === String(rToVia).toUpperCase();
+    if (!p.to) return false;
+    const pPairs = p.pairs || (p.via ? [{ from: p.via, to: p.toVia || p.via }] : []);
+    if (!pPairs.length) return false;
+    return p.to.toUpperCase() === String(rel.to).toUpperCase()
+      && pairsKey(pPairs) === pairsKey(incomingPairs);
   });
 
   if (same) {
@@ -256,15 +303,30 @@ function writeFileAtomic(filePath, content) {
 /** Girdiyi doğrular ve normalize eder. */
 function normalizeRelation(input) {
   const from = String(input?.from || '').trim();
-  const via = String(input?.via || '').trim();
   const to = String(input?.to || '').trim();
-  const toViaRaw = String(input?.toVia || '').trim();
   if (!from) throw new Error('Kaynak tablo (from) gerekli.');
-  if (!via) throw new Error('Kaynak kolon (via) gerekli.');
   if (!to) throw new Error('Hedef tablo (to) gerekli.');
   if (from.toUpperCase() === to.toUpperCase()) {
     throw new Error('Kaynak ve hedef tablo aynı olamaz.');
   }
+
+  // Kolon çiftleri: yeni `pairs` dizisi ya da eski `via`/`toVia`.
+  let pairs;
+  if (Array.isArray(input?.pairs) && input.pairs.length) {
+    pairs = input.pairs
+      .map((p) => ({
+        from: String(p?.from || '').trim(),
+        to: String(p?.to || p?.from || '').trim(),
+      }))
+      .filter((p) => p.from);
+  } else {
+    const via = String(input?.via || '').trim();
+    if (!via) throw new Error('Kaynak kolon (via) gerekli.');
+    pairs = [{ from: via, to: String(input?.toVia || '').trim() || via }];
+  }
+  if (!pairs.length) throw new Error('En az bir kolon çifti gerekli.');
+  for (const p of pairs) if (!p.to) p.to = p.from;
+
   const confidence = String(input?.confidence || 'high').toLowerCase();
   if (!VALID_CONFIDENCE.has(confidence)) {
     throw new Error(`Geçersiz confidence: ${confidence} (high/medium/low).`);
@@ -275,9 +337,11 @@ function normalizeRelation(input) {
   }
   return {
     from,
-    via,
     to,
-    toVia: toViaRaw || via,
+    pairs,
+    // Geriye dönük alanlar (ilk çift).
+    via: pairs[0].from,
+    toVia: pairs[0].to,
     confidence,
     source,
     note: input?.note ? String(input.note).trim() : null,
@@ -337,6 +401,132 @@ export function addRelation(input) {
   return saved;
 }
 
+/** Env + tablo için tablo bloğunu yeniden bulur (satır kaymasına karşı). */
+function locateTableBlock(lines, env, table) {
+  const dbBlock = findBlock(lines, 0, lines.length, 0, 'databases');
+  if (!dbBlock) return null;
+  const envBlock = findBlock(lines, dbBlock.start, dbBlock.end, 2, env);
+  if (!envBlock) return null;
+  const tablesBlock = findBlock(lines, envBlock.start, envBlock.end, 4, 'tables');
+  if (!tablesBlock) return null;
+  return findBlock(lines, tablesBlock.start, tablesBlock.end, 6, table);
+}
+
+/** Env + tablo için relationships bloğunu yeniden bulur. */
+function locateRelationBlock(lines, env, table) {
+  const tableBlock = locateTableBlock(lines, env, table);
+  if (!tableBlock) return null;
+  return findBlock(lines, tableBlock.start, tableBlock.end, 8, 'relationships');
+}
+
+/**
+ * YAML metninden eşleşen ilişki öğesini siler (yorumları korur).
+ * @param {string} text
+ * @param {object} rel normalize edilmiş ilişki (+ env)
+ * @returns {string}
+ */
+function removeRelationFromYaml(text, rel) {
+  const lines = text.split('\n');
+  const env = rel.env || 'test';
+
+  const dbBlock = findBlock(lines, 0, lines.length, 0, 'databases');
+  if (!dbBlock) return text;
+  const envBlock = findBlock(lines, dbBlock.start, dbBlock.end, 2, env);
+  if (!envBlock) return text;
+  const tablesBlock = findBlock(lines, envBlock.start, envBlock.end, 4, 'tables');
+  if (!tablesBlock) return text;
+  const tableBlock = findBlock(lines, tablesBlock.start, tablesBlock.end, 6, rel.from);
+  if (!tableBlock) return text;
+  const relBlock = findBlock(lines, tableBlock.start, tableBlock.end, 8, 'relationships');
+  if (!relBlock) return text;
+
+  const items = listItems(lines, relBlock);
+  const target = items.find((it) => {
+    const p = parseItem(it.text);
+    if (!p.to) return false;
+    const pPairs = p.pairs || (p.via ? [{ from: p.via, to: p.toVia || p.via }] : []);
+    if (!pPairs.length) return false;
+    return p.to.toUpperCase() === String(rel.to).toUpperCase()
+      && pairsKey(pPairs) === pairsKey(relPairs(rel));
+  });
+  if (!target) return text;
+  lines.splice(target.start, target.end - target.start);
+
+  // İlişki kalmadıysa boş `relationships:` (ve boş tablo bloğu) kalmasın.
+  // Satır kaydığından blokları baştan bulmak gerekir.
+  const remainingBlock = locateRelationBlock(lines, env, rel.from);
+  if (remainingBlock) {
+    const remaining = listItems(lines, remainingBlock).filter((it) => it.text.trim());
+    if (!remaining.length) {
+      const tableBlock = locateTableBlock(lines, env, rel.from);
+      const tableHasOtherContent = tableBlock
+        ? lines.slice(tableBlock.start, remainingBlock.keyLine).some((l) => l.trim())
+        : false;
+      lines.splice(remainingBlock.keyLine, 1);
+      if (!tableHasOtherContent && tableBlock) {
+        const table = locateTableBlock(lines, env, rel.from);
+        if (table) lines.splice(table.keyLine, 1);
+      }
+    }
+  }
+  return lines.join('\n');
+}
+
+/** schema.yaml'ı okur (yoksa iskelet). */
+function readSchemaText() {
+  try {
+    return fs.readFileSync(schemaYamlPath(), 'utf8');
+  } catch {
+    return 'version: 1\ndatabases:\n';
+  }
+}
+
+/**
+ * Bir ilişkiyi schema.yaml'dan siler.
+ * @param {object} input { connection, from, to, pairs|via|toVia }
+ * @returns {{ok:boolean, removed:boolean}}
+ */
+export function deleteRelation(input) {
+  const connection = String(input?.connection || '').trim();
+  if (!connection) throw new Error('connection gerekli.');
+  const { env } = resolveEnv(connection);
+  const rel = normalizeRelation(input);
+  const filePath = schemaYamlPath();
+  const before = readSchemaText();
+  const after = removeRelationFromYaml(before, { ...rel, env });
+  const removed = after !== before;
+  if (removed) {
+    writeFileAtomic(filePath, after);
+    invalidateSchemaYaml();
+    clearSchemaCache(connection, null);
+  }
+  return { ok: true, removed };
+}
+
+/**
+ * Var olan bir ilişkiyi günceller (eski kaydı silip yenisini yazar).
+ * @param {object} input { connection, original:{from,to,pairs|via|toVia}, relation:{...} }
+ * @returns {object} yazılan ilişki
+ */
+export function updateRelation(input) {
+  const connection = String(input?.connection || '').trim();
+  if (!connection) throw new Error('connection gerekli.');
+  if (!input?.original) throw new Error('original (eski ilişki) gerekli.');
+  if (!input?.relation) throw new Error('relation (yeni ilişki) gerekli.');
+  const { env } = resolveEnv(connection);
+  const original = normalizeRelation(input.original);
+  const next = normalizeRelation({ ...input.relation, from: input.relation.from || original.from });
+
+  const filePath = schemaYamlPath();
+  let text = readSchemaText();
+  text = removeRelationFromYaml(text, { ...original, env });
+  text = applyRelationToYaml(text, { ...next, env, connection });
+  writeFileAtomic(filePath, text);
+  invalidateSchemaYaml();
+  clearSchemaCache(connection, null);
+  return { ...next, env };
+}
+
 /* ---------------- SQL'den ilişki tespiti ---------------- */
 
 /** Yorumları ve string sabitlerini temizler. */
@@ -350,8 +540,9 @@ function stripSql(sql) {
 /**
  * SQL içindeki JOIN ... ON eşleşmelerinden ilişki çıkarır.
  * Yalnızca `alias.kolon = alias.kolon` biçimi; tablo adları takma adlardan çözülür.
+ * Aynı iki tablo arasındaki birden çok eşitlik tek ilişkide `pairs` olarak toplanır.
  * @param {string} sql
- * @returns {Array<{from:string, via:string, to:string}>}
+ * @returns {Array<{from:string, to:string, pairs:Array<{from:string,to:string}>}>}
  */
 export function parseJoinRelations(sql) {
   const s = stripSql(sql);
@@ -368,8 +559,7 @@ export function parseJoinRelations(sql) {
     aliases.set(table.toUpperCase(), table);
   }
 
-  const out = [];
-  const seen = new Set();
+  const groups = new Map();
   const eqRe = /\b([A-Za-z_][\w$#]*)\.([A-Za-z_][\w$#]*)\s*=\s*([A-Za-z_][\w$#]*)\.([A-Za-z_][\w$#]*)\b/g;
   while ((m = eqRe.exec(s))) {
     const t1 = aliases.get(m[1].toUpperCase());
@@ -377,12 +567,23 @@ export function parseJoinRelations(sql) {
     if (!t1 || !t2) continue;
     if (t1.toUpperCase() === t2.toUpperCase()) continue;
     if (/^sys/i.test(t1) || /^sys/i.test(t2)) continue;
-    const key = `${t1}|${m[2]}|${t2}|${m[4]}`.toUpperCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({ from: t1, via: m[2], to: t2, toVia: m[4] });
+
+    // Tablo çifti sırasından bağımsız grupla; yön ilk karşılaşmadan alınır.
+    const key = [t1.toUpperCase(), t2.toUpperCase()].sort().join('|');
+    let g = groups.get(key);
+    if (!g) {
+      g = { from: t1, to: t2, pairs: [] };
+      groups.set(key, g);
+    }
+    const reversed = g.from.toUpperCase() !== t1.toUpperCase();
+    const cf = reversed ? m[4] : m[2];
+    const ct = reversed ? m[2] : m[4];
+    const pk = `${cf}>${ct}`.toUpperCase();
+    if (!g.pairs.some((p) => `${p.from}>${p.to}`.toUpperCase() === pk)) {
+      g.pairs.push({ from: cf, to: ct });
+    }
   }
-  return out;
+  return [...groups.values()];
 }
 
 /**
@@ -408,14 +609,14 @@ export function recordDetectedRelations({ connection, sql }) {
     for (const rel of def?.relationships || []) {
       if (!rel?.to) continue;
       existing.add(
-        `${table}|${rel.via || ''}|${rel.to}|${rel.toVia || rel.via || ''}`.toUpperCase(),
+        `${table}|${rel.to}|${pairsKey(relPairs(rel))}`.toUpperCase(),
       );
     }
   }
 
   const fresh = found.filter(
     (r) => !existing.has(
-      `${r.from}|${r.via}|${r.to}|${r.toVia || r.via}`.toUpperCase(),
+      `${r.from}|${r.to}|${pairsKey(relPairs(r))}`.toUpperCase(),
     ),
   );
   if (!fresh.length) return [];

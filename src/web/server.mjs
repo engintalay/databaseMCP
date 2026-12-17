@@ -36,7 +36,7 @@ import {
   testConnection,
 } from '../config.mjs';
 import { getSchema, getTableDetail, clearSchemaCache, listDatabases } from './schema.mjs';
-import { addRelation, recordDetectedRelations } from './relations.mjs';
+import { addRelation, deleteRelation, updateRelation, recordDetectedRelations, parseJoinRelations, saveRelations } from './relations.mjs';
 
 const ROOT = path.join(import.meta.dirname, '..', '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -276,6 +276,54 @@ const server = http.createServer(async (req, res) => {
         const body = await readBody(req);
         const saved = addRelation(body);
         return sendJson(res, 200, { ok: true, relation: saved });
+      } catch (err) {
+        return sendJson(res, 400, { error: err?.message || String(err) });
+      }
+    }
+
+    if (pathname === '/api/relations/update' && req.method === 'POST') {
+      try {
+        const body = await readBody(req);
+        const saved = updateRelation(body);
+        return sendJson(res, 200, { ok: true, relation: saved });
+      } catch (err) {
+        return sendJson(res, 400, { error: err?.message || String(err) });
+      }
+    }
+
+    if (pathname === '/api/relations/delete' && req.method === 'POST') {
+      try {
+        const body = await readBody(req);
+        const result = deleteRelation(body);
+        return sendJson(res, 200, result);
+      } catch (err) {
+        return sendJson(res, 400, { error: err?.message || String(err) });
+      }
+    }
+
+    if (pathname === '/api/relations/scan' && req.method === 'POST') {
+      try {
+        const body = await readBody(req);
+        const sql = String(body?.query || '').trim();
+        const connection = String(body?.connection || '').trim();
+        if (!connection) return sendJson(res, 400, { error: 'connection gerekli.' });
+        if (!sql) return sendJson(res, 400, { error: 'Sorgu (query) gerekli.' });
+
+        const found = parseJoinRelations(sql);
+        if (!found.length) {
+          return sendJson(res, 200, { ok: true, found: [], saved: [], message: 'Sorguda JOIN ilişkisi bulunamadı.' });
+        }
+        const save = body?.save !== false;
+        let saved = [];
+        if (save) {
+          saved = saveRelations(connection, found.map((r) => ({
+            ...r,
+            confidence: String(body?.confidence || 'medium'),
+            source: String(body?.source || 'detected'),
+            note: body?.note ? String(body.note) : 'SQL sorgusundan tarandı.',
+          })));
+        }
+        return sendJson(res, 200, { ok: true, found, saved });
       } catch (err) {
         return sendJson(res, 400, { error: err?.message || String(err) });
       }

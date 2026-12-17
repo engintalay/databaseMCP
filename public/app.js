@@ -24,6 +24,7 @@
     databases: null,
     connections: [],
     editing: null,
+    editingRelation: null,
   };
 
   function setStatus(text, kind) {
@@ -633,17 +634,22 @@
     ));
   }
 
-  function relRow(r, pred, onPromote) {
+  function relRow(r, pred, opts = {}) {
     const row = el('div', 'rel' + (pred ? ' pred' : ''));
     row.appendChild(el('span', 'tag ' + (pred ? 'pred' : 'verified'), pred ? 'tahmin' : 'kesin'));
     row.appendChild(el('span', null, r.from));
     row.appendChild(el('span', 'arrow', '→'));
     row.appendChild(el('span', null, r.to));
-    if (r.via) {
-      const label = r.toVia && r.toVia.toUpperCase() !== r.via.toUpperCase()
-        ? `(${r.via} → ${r.toVia})`
-        : `(${r.via})`;
-      row.appendChild(el('span', 'via', label));
+    const pairs = Array.isArray(r.pairs) && r.pairs.length
+      ? r.pairs
+      : (r.via ? [{ from: r.via, to: r.toVia || r.via }] : []);
+    if (pairs.length) {
+      const label = pairs
+        .map((p) => (p.to && p.to.toUpperCase() !== String(p.from).toUpperCase()
+          ? `${p.from} → ${p.to}`
+          : p.from))
+        .join(', ');
+      row.appendChild(el('span', 'via', `(${label})`));
     }
     if (r.source) row.appendChild(el('span', 'src', r.source));
     if (r.targetMissing) {
@@ -651,10 +657,20 @@
       b.title = 'Hedef tablo bu veritabanında yok; ilişki schema.yaml\'dan geliyor.';
       row.appendChild(b);
     }
-    if (onPromote) {
+    if (opts.onPromote) {
       const b = el('button', 'mini', 'Kesinleştir');
       b.title = 'Bu ilişkiyi doğrulanmış (kesin) olarak schema.yaml\'a yaz';
-      b.addEventListener('click', () => onPromote(r));
+      b.addEventListener('click', () => opts.onPromote(r));
+      row.appendChild(b);
+    }
+    if (opts.onEdit) {
+      const b = el('button', 'mini', 'Düzenle');
+      b.addEventListener('click', () => opts.onEdit(r));
+      row.appendChild(b);
+    }
+    if (opts.onDelete) {
+      const b = el('button', 'mini', 'Sil');
+      b.addEventListener('click', () => opts.onDelete(r));
       row.appendChild(b);
     }
     if (r.note) row.appendChild(el('span', 'note', r.note));
@@ -688,12 +704,14 @@
 
   async function promoteRelation(r) {
     try {
+      const pairs = Array.isArray(r.pairs) && r.pairs.length
+        ? r.pairs
+        : [{ from: r.via, to: r.toVia || r.via }];
       await postJson('/api/relations', {
         connection: connSel.value,
         from: r.from,
-        via: r.via,
         to: r.to,
-        toVia: r.toVia || r.via,
+        pairs,
         confidence: 'high',
         source: 'verified',
         note: r.source === 'inferred' ? null : (r.note || null),
@@ -704,33 +722,36 @@
     }
   }
 
-  function relationForm(d) {
+  async function deleteRelation(r) {
+    if (!confirm(`${r.from} → ${r.to} ilişkisi silinsin mi?`)) return;
+    try {
+      await postJson('/api/relations/delete', {
+        connection: connSel.value,
+        from: r.from,
+        to: r.to,
+        pairs: r.pairs || [{ from: r.via, to: r.toVia || r.via }],
+      });
+      await reloadSchemaKeepSelection();
+    } catch (err) {
+      setStatus('İlişki silinemedi: ' + (err.message || err), 'err');
+    }
+  }
+
+  function relationForm(d, opts = {}) {
     const wrap = el('div', 'rel-form');
     const row1 = el('div', 'row');
 
+    const original = opts.original || null;
     const from = el('input');
-    from.value = d.table;
+    from.value = (original?.from) || d.table;
     from.placeholder = 'Kaynak tablo';
     from.setAttribute('aria-label', 'Kaynak tablo');
-
-    // Kaynak kolon: seçili tablonun canlı kolonlarından seçilir.
-    const via = el('select');
-    via.setAttribute('aria-label', 'Kaynak kolon');
-    const viaEmpty = document.createElement('option');
-    viaEmpty.value = '';
-    viaEmpty.textContent = 'Kaynak kolon…';
-    via.appendChild(viaEmpty);
-    for (const c of (d.columns || [])) {
-      const o = document.createElement('option');
-      o.value = c.name;
-      o.textContent = c.name;
-      via.appendChild(o);
-    }
 
     const to = el('input');
     to.placeholder = 'Hedef tablo';
     to.setAttribute('list', 'rel-to-list');
     to.setAttribute('aria-label', 'Hedef tablo');
+    to.value = original?.to || '';
     const list = el('datalist');
     list.id = 'rel-to-list';
     for (const t of (state.schema?.tables || [])) {
@@ -739,67 +760,124 @@
       list.appendChild(o);
     }
 
-    // Hedef kolon: hedef tablo seçilince onun kolonları yüklenir.
-    const toVia = el('select');
-    toVia.setAttribute('aria-label', 'Hedef kolon');
-    toVia.disabled = true;
-    const toViaEmpty = document.createElement('option');
-    toViaEmpty.value = '';
-    toViaEmpty.textContent = 'Hedef kolon…';
-    toVia.appendChild(toViaEmpty);
+    row1.appendChild(from);
+    row1.appendChild(to);
+    row1.appendChild(list);
 
-    async function loadTargetColumns() {
-      const name = to.value.trim();
-      toVia.innerHTML = '';
+    // Kolon çiftleri: her satır bir kaynak→hedef kolon eşleşmesi.
+    const pairsWrap = el('div', 'rel-pairs');
+    let targetColumns = [];
+
+    function fillSourceOptions(sel) {
+      const keep = sel.value;
+      sel.innerHTML = '';
       const empty = document.createElement('option');
       empty.value = '';
-      empty.textContent = 'Hedef kolon…';
-      toVia.appendChild(empty);
-      if (!name) {
-        toVia.disabled = true;
-        return;
+      empty.textContent = 'Kaynak kolon…';
+      sel.appendChild(empty);
+      for (const c of (d.columns || [])) {
+        const o = document.createElement('option');
+        o.value = c.name;
+        o.textContent = c.name;
+        sel.appendChild(o);
       }
-      toVia.disabled = false;
-      try {
-        const qs = new URLSearchParams({ connection: connSel.value, table: name });
-        const database = state.database || dbSel.value || null;
-        if (database) qs.set('database', database);
-        const res = await fetch(`/api/table?${qs}`);
-        const data = await res.json();
-        if (!res.ok || data.error) throw new Error(data.error || 'Kolonlar alınamadı');
-        for (const c of (data.columns || [])) {
-          const o = document.createElement('option');
-          o.value = c.name;
-          o.textContent = c.name;
-          toVia.appendChild(o);
-        }
-        // Kaynak kolonla aynı adlı hedef kolon varsa otomatik seç.
-        const same = (data.columns || []).find(
+      if (keep) sel.value = keep;
+    }
+
+    function fillTargetOptions(sel) {
+      const keep = sel.value;
+      sel.innerHTML = '';
+      const empty = document.createElement('option');
+      empty.value = '';
+      empty.textContent = targetColumns.length ? 'Hedef kolon…' : '(hedef tablo seçin)';
+      sel.appendChild(empty);
+      for (const c of targetColumns) {
+        const o = document.createElement('option');
+        o.value = c.name;
+        o.textContent = c.name;
+        sel.appendChild(o);
+      }
+      sel.disabled = !targetColumns.length;
+      if (keep) sel.value = keep;
+    }
+
+    function makePairRow() {
+      const row = el('div', 'rel-pair');
+      const via = el('select');
+      via.className = 'rel-via';
+      via.setAttribute('aria-label', 'Kaynak kolon');
+      fillSourceOptions(via);
+
+      const toVia = el('select');
+      toVia.className = 'rel-tovia';
+      toVia.setAttribute('aria-label', 'Hedef kolon');
+      fillTargetOptions(toVia);
+
+      // Kaynak kolonla aynı adlı hedef kolon varsa otomatik seç.
+      via.addEventListener('change', () => {
+        if (!via.value) return;
+        const same = targetColumns.find(
           (c) => c.name.toUpperCase() === via.value.toUpperCase(),
         );
         if (same) toVia.value = same.name;
-      } catch (err) {
-        const o = document.createElement('option');
-        o.value = '';
-        o.textContent = '(kolonlar alınamadı)';
-        toVia.appendChild(o);
+      });
+
+      const del = el('button', 'mini', '×');
+      del.title = 'Bu kolon çiftini kaldır';
+      del.addEventListener('click', () => {
+        if (pairsWrap.children.length > 1) row.remove();
+      });
+
+      row.appendChild(via);
+      row.appendChild(el('span', 'arrow', '→'));
+      row.appendChild(toVia);
+      row.appendChild(del);
+      return row;
+    }
+
+    async function loadTargetColumns() {
+      const name = to.value.trim();
+      targetColumns = [];
+      if (name) {
+        try {
+          const qs = new URLSearchParams({ connection: connSel.value, table: name });
+          const database = state.database || dbSel.value || null;
+          if (database) qs.set('database', database);
+          const res = await fetch(`/api/table?${qs}`);
+          const data = await res.json();
+          if (!res.ok || data.error) throw new Error(data.error || 'Kolonlar alınamadı');
+          targetColumns = data.columns || [];
+        } catch {
+          targetColumns = [];
+        }
+      }
+      for (const row of pairsWrap.querySelectorAll('.rel-pair')) {
+        const sel = row.querySelector('.rel-tovia');
+        const preset = row._presetTo || sel.value;
+        fillTargetOptions(sel);
+        if (preset) sel.value = preset;
+        row._presetTo = null;
       }
     }
 
     to.addEventListener('change', loadTargetColumns);
-    via.addEventListener('change', () => {
-      if (!toVia.value) return;
-      const opt = [...toVia.options].find(
-        (o) => o.value.toUpperCase() === via.value.toUpperCase(),
-      );
-      if (opt) toVia.value = opt.value;
-    });
 
-    row1.appendChild(from);
-    row1.appendChild(via);
-    row1.appendChild(to);
-    row1.appendChild(toVia);
-    row1.appendChild(list);
+    const initPairs = (original?.pairs && original.pairs.length)
+      ? original.pairs
+      : (original?.via ? [{ from: original.via, to: original.toVia || original.via }] : [null]);
+
+    for (const p of initPairs) {
+      const row = makePairRow();
+      if (p) {
+        row.querySelector('.rel-via').value = p.from;
+        // hedef kolon hedef tablo yüklenince dolacak
+        row._presetTo = p.to;
+      }
+      pairsWrap.appendChild(row);
+    }
+
+    const addPair = el('button', 'mini', '+ Kolon çifti ekle');
+    addPair.addEventListener('click', () => pairsWrap.appendChild(makePairRow()));
 
     const row2 = el('div', 'row');
     const conf = el('select');
@@ -830,26 +908,52 @@
     row2.appendChild(status);
 
     const hint = el('div', 'hint',
-      'Kaynak ve hedef kolonlar seçilir; aynı iki tablo arasında farklı kolon ' +
-      'çiftleriyle birden fazla ilişki tanımlanabilir. Kesin sayılması için ' +
-      'source=verified + confidence=high gerekir. Diğerleri tahmin olarak ' +
-      'gösterilir; hiçbir işlem onlara dayanmaz.');
+      'Her satır bir kaynak→hedef kolon çiftidir. "+ Kolon çifti ekle" ile ' +
+      'bileşik (çoklu kolon) ilişki tanımlanabilir; aynı iki tablo arasında ' +
+      'farklı kolon çiftleriyle birden fazla ilişki de kurulabilir. Kesin ' +
+      'sayılması için source=verified + confidence=high gerekir. Diğerleri ' +
+      'tahmin olarak gösterilir; hiçbir işlem onlara dayanmaz.');
+
+    if (original) {
+      conf.value = original.confidence || 'high';
+      src.value = original.source || 'verified';
+      note.value = original.note || '';
+      // Düzenleme modunda iptal.
+      const cancel = el('button', 'mini', 'İptal');
+      cancel.addEventListener('click', () => {
+        state.editingRelation = null;
+        renderTab();
+      });
+      row2.insertBefore(cancel, btn);
+    }
 
     btn.addEventListener('click', async () => {
       btn.disabled = true;
       status.className = 'form-status busy';
       status.textContent = 'Kaydediliyor…';
       try {
-        await postJson('/api/relations', {
+        const pairs = [...pairsWrap.querySelectorAll('.rel-pair')]
+          .map((row) => ({
+            from: row.querySelector('.rel-via').value.trim(),
+            to: row.querySelector('.rel-tovia').value.trim(),
+          }))
+          .filter((p) => p.from);
+        if (!pairs.length) throw new Error('En az bir kaynak kolon seçin.');
+        const payload = {
           connection: connSel.value,
           from: from.value.trim(),
-          via: via.value.trim(),
           to: to.value.trim(),
-          toVia: toVia.value.trim() || via.value.trim(),
+          pairs,
           confidence: conf.value,
           source: src.value,
           note: note.value.trim() || null,
-        });
+        };
+        if (original) {
+          await postJson('/api/relations/update', { connection: connSel.value, original, relation: payload });
+          state.editingRelation = null;
+        } else {
+          await postJson('/api/relations', payload);
+        }
         await reloadSchemaKeepSelection();
       } catch (err) {
         status.className = 'form-status err';
@@ -858,8 +962,72 @@
       }
     });
 
+    // hedef tablo önceden doluysa kolonları yükle
+    if (to.value.trim()) loadTargetColumns();
+
     wrap.appendChild(row1);
+    wrap.appendChild(pairsWrap);
+    wrap.appendChild(addPair);
     wrap.appendChild(row2);
+    wrap.appendChild(hint);
+    return wrap;
+  }
+
+  function relationScanBox() {
+    const wrap = el('div', 'rel-form rel-scan');
+    const ta = document.createElement('textarea');
+    ta.placeholder = 'JOIN içeren SQL yapıştırın; tespit edilen tablo/kolon eşleşmeleri schema.yaml\'a yazılır (source=detected).';
+    ta.setAttribute('aria-label', 'SQL');
+    const row = el('div', 'row');
+    const conf = el('select');
+    for (const v of ['medium', 'high', 'low']) {
+      const o = document.createElement('option');
+      o.value = v; o.textContent = `confidence: ${v}`; conf.appendChild(o);
+    }
+    const src = el('select');
+    for (const v of ['detected', 'tentative', 'verified']) {
+      const o = document.createElement('option');
+      o.value = v; o.textContent = `source: ${v}`; src.appendChild(o);
+    }
+    const btn = el('button', 'primary', 'Tara ve Kaydet');
+    const status = el('span', 'form-status');
+    row.appendChild(conf);
+    row.appendChild(src);
+    row.appendChild(btn);
+    row.appendChild(status);
+    const hint = el('div', 'hint',
+      'Sorgu çalıştırılmaz; yalnızca JOIN ... ON eşitlikleri ayrıştırılır. ' +
+      'Aynı tablo çifti için birden çok kolon eşleşmesi tek ilişkide (pairs) toplanır. ' +
+      'Mevcut doğrulanmış kayıtlar ezilmez.');
+
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      status.className = 'form-status busy';
+      status.textContent = 'Taranıyor…';
+      try {
+        const r = await postJson('/api/relations/scan', {
+          connection: connSel.value,
+          query: ta.value,
+          confidence: conf.value,
+          source: src.value,
+        });
+        const n = (r.saved || []).length;
+        const f = (r.found || []).length;
+        status.className = 'form-status ok';
+        status.textContent = f
+          ? `${f} ilişki bulundu, ${n} yeni kayıt yazıldı.`
+          : (r.message || 'İlişki bulunamadı.');
+        if (n) await reloadSchemaKeepSelection();
+        else btn.disabled = false;
+      } catch (err) {
+        status.className = 'form-status err';
+        status.textContent = err.message || String(err);
+        btn.disabled = false;
+      }
+    });
+
+    wrap.appendChild(ta);
+    wrap.appendChild(row);
     wrap.appendChild(hint);
     return wrap;
   }
@@ -874,12 +1042,16 @@
       (r) => r.from.toUpperCase() === name || r.to.toUpperCase() === name,
     );
 
+    const onEdit = (r) => { state.editingRelation = r; renderTab(); };
+
     tabBody.appendChild(el('div', 'section-label', `Kesin ilişkiler (schema.yaml) — ${verified.length}`));
     if (!verified.length) {
       tabBody.appendChild(el('div', 'empty', 'Bu tablo için tanımlı kesin ilişki yok.'));
     } else {
       const list = el('div', 'rel-list');
-      for (const r of verified) list.appendChild(relRow(r, false));
+      for (const r of verified) {
+        list.appendChild(relRow(r, false, { onEdit, onDelete: deleteRelation }));
+      }
       tabBody.appendChild(list);
     }
 
@@ -888,12 +1060,18 @@
       tabBody.appendChild(el('div', 'empty', 'Tahmin yok.'));
     } else {
       const list = el('div', 'rel-list');
-      for (const r of preds) list.appendChild(relRow(r, true, promoteRelation));
+      for (const r of preds) {
+        list.appendChild(relRow(r, true, { onPromote: promoteRelation, onEdit, onDelete: deleteRelation }));
+      }
       tabBody.appendChild(list);
     }
 
-    tabBody.appendChild(el('div', 'section-label', 'İlişki ekle / güncelle (schema.yaml)'));
-    tabBody.appendChild(relationForm(d));
+    const label = state.editingRelation ? 'İlişkiyi düzenle (schema.yaml)' : 'İlişki ekle / güncelle (schema.yaml)';
+    tabBody.appendChild(el('div', 'section-label', label));
+    tabBody.appendChild(relationForm(d, { original: state.editingRelation || null }));
+
+    tabBody.appendChild(el('div', 'section-label', 'Sorgudan ilişki tara (JOIN)'));
+    tabBody.appendChild(relationScanBox());
   }
 
   function renderSample(d) {
@@ -986,9 +1164,16 @@
       }
     };
 
-    const edgeLabel = (r) => (r.toVia && r.toVia.toUpperCase() !== String(r.via || '').toUpperCase()
-      ? `${r.via}→${r.toVia}`
-      : r.via);
+    const edgeLabel = (r) => {
+      const pairs = Array.isArray(r.pairs) && r.pairs.length
+        ? r.pairs
+        : (r.via ? [{ from: r.via, to: r.toVia || r.via }] : []);
+      return pairs
+        .map((p) => (p.to && p.to.toUpperCase() !== String(p.from).toUpperCase()
+          ? `${p.from}→${p.to}`
+          : p.from))
+        .join(', ');
+    };
     for (const r of verified) drawEdge(r.from, r.to, false, edgeLabel(r));
     for (const r of preds) drawEdge(r.from, r.to, true, edgeLabel(r));
 

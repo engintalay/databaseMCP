@@ -473,6 +473,26 @@ async function pgIdColumns(conn) {
 }
 
 /**
+ * İlişkinin kolon çiftlerini normalize eder (yeni `pairs` ya da eski `via`/`toVia`).
+ * @param {object} rel
+ * @returns {Array<{from:string,to:string}>}
+ */
+function relPairs(rel) {
+  if (Array.isArray(rel?.pairs) && rel.pairs.length) {
+    return rel.pairs
+      .map((p) => ({ from: p?.from, to: p?.to || p?.from }))
+      .filter((p) => p.from);
+  }
+  if (rel?.via) return [{ from: rel.via, to: rel.toVia || rel.via }];
+  return [];
+}
+
+/** Kolon çiftlerini tekilleştirme anahtarına çevirir. */
+function pairsKey(pairs) {
+  return pairs.map((p) => `${p.from}>${p.to}`.toUpperCase()).join('&');
+}
+
+/**
  * schema.yaml'daki ilişkileri normalize eder.
  * @param {object} db schema.yaml databases.<env>
  * @returns {Array<object>}
@@ -484,11 +504,13 @@ function yamlRelations(db) {
     for (const rel of def?.relationships || []) {
       if (!rel || !rel.to) continue;
       const verified = rel.source === 'verified' && rel.confidence === 'high';
+      const pairs = relPairs(rel);
       out.push({
         from: table,
-        via: rel.via || null,
+        via: rel.via || pairs[0]?.from || null,
         to: rel.to,
-        toVia: rel.toVia || rel.via || null,
+        toVia: rel.toVia || pairs[0]?.to || null,
+        pairs,
         confidence: rel.confidence || 'low',
         source: rel.source || 'tentative',
         note: rel.note || null,
@@ -585,11 +607,11 @@ export async function getSchema(connectionName, database) {
   const relations = yamlRelations(db);
   // YAML'da tanımlı bir ilişki (kesin ya da tahmin) canlı çıkarımla tekrarlanmasın.
   const knownKeys = new Set(
-    relations.map((r) => `${r.from}|${r.via || ''}|${r.to}|${r.toVia || r.via || ''}`.toUpperCase()),
+    relations.map((r) => `${r.from}|${r.to}|${pairsKey(r.pairs)}`.toUpperCase()),
   );
   const predictions = inferredRelations(tables, columnsByTable).filter(
     (p) => !knownKeys.has(
-      `${p.from}|${p.via || ''}|${p.to}|${p.toVia || p.via || ''}`.toUpperCase(),
+      `${p.from}|${p.to}|${pairsKey(relPairs(p))}`.toUpperCase(),
     ),
   );
 
@@ -679,6 +701,7 @@ export async function getTableDetail(connectionName, table, database) {
       via: r.via || null,
       to: r.to,
       toVia: r.toVia || r.via || null,
+      pairs: relPairs(r),
       confidence: r.confidence || 'low',
       source: r.source || 'tentative',
       note: r.note || null,
