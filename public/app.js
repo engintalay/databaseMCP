@@ -641,6 +641,11 @@
     row.appendChild(el('span', null, r.to));
     if (r.via) row.appendChild(el('span', 'via', `(${r.via})`));
     if (r.source) row.appendChild(el('span', 'src', r.source));
+    if (r.targetMissing) {
+      const b = el('span', 'tag missing', 'hedef yok');
+      b.title = 'Hedef tablo bu veritabanında yok; ilişki schema.yaml\'dan geliyor.';
+      row.appendChild(b);
+    }
     if (onPromote) {
       const b = el('button', 'mini', 'Kesinleştir');
       b.title = 'Bu ilişkiyi doğrulanmış (kesin) olarak schema.yaml\'a yaz';
@@ -844,8 +849,12 @@
     const l2 = el('span');
     l2.appendChild(el('span', 'line pred'));
     l2.appendChild(document.createTextNode('tahmin (tıklanamaz)'));
+    const l3 = el('span');
+    l3.appendChild(el('span', 'line missing'));
+    l3.appendChild(document.createTextNode('hedef bu VT\'de yok'));
     legend.appendChild(l1);
     legend.appendChild(l2);
+    legend.appendChild(l3);
     wrap.appendChild(legend);
 
     const W = 1000, H = 560, cx = W / 2, cy = H / 2;
@@ -860,7 +869,7 @@
       const other = r.from.toUpperCase() === name ? r.to : r.from;
       if (other.toUpperCase() === name || seen.has(other.toUpperCase())) continue;
       seen.add(other.toUpperCase());
-      neighbors.push({ name: other, via: r.via, pred: false });
+      neighbors.push({ name: other, via: r.via, pred: false, missing: Boolean(r.targetMissing) });
     }
     for (const r of preds) {
       const other = r.from.toUpperCase() === name ? r.to : r.from;
@@ -900,9 +909,9 @@
     for (const r of verified) drawEdge(r.from, r.to, false, r.via);
     for (const r of preds) drawEdge(r.from, r.to, true, r.via);
 
-    const drawNode = (label, x, y, center, pred) => {
+    const drawNode = (label, x, y, center, pred, missing) => {
       const g = document.createElementNS(ns, 'g');
-      g.setAttribute('class', 'node' + (center ? ' center' : '') + (pred ? ' pred' : ''));
+      g.setAttribute('class', 'node' + (center ? ' center' : '') + (pred ? ' pred' : '') + (missing ? ' missing' : ''));
       const w = Math.max(90, label.length * 7 + 20);
       const rect = document.createElementNS(ns, 'rect');
       rect.setAttribute('x', x - w / 2); rect.setAttribute('y', y - 14);
@@ -914,17 +923,17 @@
       t.setAttribute('text-anchor', 'middle');
       t.textContent = label;
       g.appendChild(t);
-      if (!center && !pred) {
+      if (!center && !pred && !missing) {
         g.style.cursor = 'pointer';
         g.addEventListener('click', () => selectTable(label));
       }
       svg.appendChild(g);
     };
 
-    drawNode(name, cx, cy, true, false);
+    drawNode(name, cx, cy, true, false, false);
     for (const n of neighbors) {
       const p = positions.get(n.name.toUpperCase());
-      drawNode(n.name, p.x, p.y, false, n.pred);
+      drawNode(n.name, p.x, p.y, false, n.pred, n.missing);
     }
 
     wrap.appendChild(svg);

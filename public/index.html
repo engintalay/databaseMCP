@@ -139,6 +139,7 @@
   .rel .tag { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: #2a2f3a; color: var(--muted); }
   .rel .tag.verified { background: #1f3a2e; color: #9fe3c2; }
   .rel .tag.pred { background: #332f45; color: #c3b6ff; }
+  .rel .tag.missing { background: #3a2a1f; color: #e3b98f; }
   .section-label { margin: 22px 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); }
   .section-label.pred { color: #8f86b8; }
   .rel .src { font-size: 10px; color: var(--muted); border: 1px solid var(--border); border-radius: 4px; padding: 0 5px; }
@@ -168,12 +169,15 @@
   .graph-legend { display: flex; gap: 16px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
   .graph-legend .line { display: inline-block; width: 26px; height: 0; border-top: 2px solid var(--accent); vertical-align: middle; margin-right: 6px; }
   .graph-legend .line.pred { border-top: 2px dashed #8f86b8; }
+  .graph-legend .line.missing { border-top: 2px dotted #c9a882; }
   svg.graph { width: 100%; height: 560px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
   svg.graph .node rect { fill: #202634; stroke: #3a4150; }
   svg.graph .node.center rect { fill: #24304a; stroke: var(--accent); }
   svg.graph .node text { fill: var(--text); font-family: var(--mono); font-size: 11px; }
   svg.graph .node.pred rect { fill: #1c1a26; stroke: #4a4463; stroke-dasharray: 4 3; }
   svg.graph .node.pred text { fill: #a99fd0; }
+  svg.graph .node.missing rect { fill: #241f1a; stroke: #5a4632; stroke-dasharray: 2 3; }
+  svg.graph .node.missing text { fill: #c9a882; }
   svg.graph .edge { stroke: var(--accent); stroke-width: 1.6; fill: none; }
   svg.graph .edge.pred { stroke: #8f86b8; stroke-dasharray: 5 4; stroke-width: 1.2; opacity: .7; }
   svg.graph .edge-label { fill: var(--muted); font-family: var(--mono); font-size: 9.5px; }

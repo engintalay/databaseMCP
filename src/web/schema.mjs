@@ -590,12 +590,16 @@ export async function getSchema(connectionName, database) {
     (p) => !knownKeys.has(`${p.from}|${p.via || ''}|${p.to}`.toUpperCase()),
   );
 
-  // schema.yaml belirli bir VT için yazılmıştır; seçili VT'de olmayan
-  // tabloların ilişkileri gösterilmez (yanlış VT izlenimi vermemek için).
+  // schema.yaml belirli bir VT için yazılmıştır. Kaynak tablo seçili VT'de
+  // varsa ilişki gösterilir; hedef tablo yoksa `targetMissing` ile işaretlenir
+  // (ör. sözlük ilişkileri operasyonel EVDB'yi gösterir, arşiv VT'sinde hedef yok).
   const tableNames = new Set(tables.map((t) => t.name.toUpperCase()));
-  const inDb = (r) => tableNames.has(r.from.toUpperCase()) && tableNames.has(r.to.toUpperCase());
-  const relationsInDb = relations.filter(inDb);
-  const predictionsInDb = predictions.filter(inDb);
+  const fromInDb = (r) => tableNames.has(r.from.toUpperCase());
+  const bothInDb = (r) => fromInDb(r) && tableNames.has(r.to.toUpperCase());
+  const relationsInDb = relations
+    .filter(fromInDb)
+    .map((r) => (bothInDb(r) ? r : { ...r, targetMissing: true }));
+  const predictionsInDb = predictions.filter(bothInDb);
   const missingDocumented = Object.keys(documented).filter(
     (t) => !tableNames.has(t.toUpperCase()),
   );
