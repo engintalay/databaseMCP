@@ -27,6 +27,8 @@
     editingRelation: null,
     scanQuery: '',
     scanResult: null,
+    genTable: null,
+    genSql: null,
   };
 
   function setStatus(text, kind) {
@@ -431,7 +433,7 @@
     for (const n of tableList.querySelectorAll('.titem')) {
       n.classList.toggle('active', n.dataset.table === name);
     }
-    if (state.tab === 'sql' || state.tab === 'scan') return;
+    if (state.tab === 'sql' || state.tab === 'scan' || state.tab === 'gen') return;
     await loadDetail(name);
     renderTab();
   }
@@ -483,6 +485,10 @@
     }
     if (state.tab === 'scan') {
       renderScanPage();
+      return;
+    }
+    if (state.tab === 'gen') {
+      renderGenPage();
       return;
     }
     if (!state.selected) {
@@ -1135,6 +1141,156 @@
     if (state.scanResult) {
       showResults(state.scanResult.found || [], (state.scanResult.saved || []).length);
     }
+  }
+
+  /* -------- AI'sız SQL üretimi (ilişki/tahmin grafiğinden) -------- */
+
+  function renderGenPage() {
+    const wrap = el('div', 'scan-page');
+
+    wrap.appendChild(el('div', 'section-label', 'SQL üret (AI yok — ilişki grafiğinden)'));
+    wrap.appendChild(el('div', 'hint',
+      'Sorgu, schema.yaml’daki kesin ilişkiler ve canlı tahminler kullanılarak ' +
+      'sabit kuralla üretilir; LLM/AI çağrılmaz, sorgu çalıştırılmaz. ' +
+      'Merkez tablo olarak yalnızca ilişkisi/tahmini olan tablolar listelenir. ' +
+      'Tahminler varsayılan olarak yorum satırıdır; "tahminleri dahil et" ile aktif join olur.'));
+
+    const s = state.schema;
+    if (!s) {
+      tabBody.appendChild(el('div', 'empty', 'Şema henüz yüklenmedi.'));
+      return;
+    }
+
+    // İlişkisi/tahmini olan tablolar; kesin ilişki sayısı çok olan önce.
+    const degree = new Map();
+    const bump = (r) => {
+      for (const n of [r.from, r.to]) {
+        const k = String(n).toUpperCase();
+        const cur = degree.get(k) || { verified: 0, predicted: 0 };
+        if (r.kind === 'verified') cur.verified += 1; else cur.predicted += 1;
+        degree.set(k, cur);
+      }
+    };
+    (s.relations || []).forEach(bump);
+    (s.predictions || []).forEach(bump);
+    const candidates = [...degree.entries()]
+      .filter(([k]) => (s.tables || []).some((t) => t.name.toUpperCase() === k))
+      .sort((a, b) => (b[1].verified - a[1].verified) || (b[1].predicted - a[1].predicted));
+
+    const row = el('div', 'row');
+    const tableSel = el('select');
+    tableSel.setAttribute('aria-label', 'Merkez tablo');
+    for (const [k, deg] of candidates) {
+      const t = (s.tables || []).find((x) => x.name.toUpperCase() === k);
+      const o = document.createElement('option');
+      o.value = t.name;
+      o.textContent = `${t.name}  (kesin ${deg.verified}, tahmin ${deg.predicted})`;
+      tableSel.appendChild(o);
+    }
+    if (state.genTable && candidates.some(([k]) => k === state.genTable.toUpperCase())) {
+      tableSel.value = state.genTable || tableSel.value;
+    } else if (state.selected && degree.has(state.selected.toUpperCase())) {
+      tableSel.value = state.selected;
+    }
+    tableSel.addEventListener('change', () => { state.genTable = tableSel.value; });
+
+    const depthSel = el('select');
+    depthSel.setAttribute('aria-label', 'Derinlik');
+    for (const v of [1, 2, 3]) {
+      const o = document.createElement('option');
+      o.value = String(v);
+      o.textContent = `derinlik ${v}`;
+      if (v === 2) o.selected = true;
+      depthSel.appendChild(o);
+    }
+    const limitEl = el('input');
+    limitEl.type = 'number';
+    limitEl.value = '100';
+    limitEl.min = '0';
+    limitEl.style.width = '80px';
+    limitEl.setAttribute('aria-label', 'TOP değeri (0 = sınırsız)');
+    limitEl.title = 'TOP değeri (0 = sınırsız)';
+
+    const predLabel = el('label', 'hint');
+    const predChk = document.createElement('input');
+    predChk.type = 'checkbox';
+    predLabel.appendChild(predChk);
+    predLabel.appendChild(document.createTextNode(' tahminleri dahil et'));
+
+    const genBtn = el('button', 'primary', 'SQL Üret');
+    const status = el('span', 'form-status');
+    row.appendChild(tableSel);
+    row.appendChild(depthSel);
+    row.appendChild(limitEl);
+    row.appendChild(predLabel);
+    row.appendChild(genBtn);
+    row.appendChild(status);
+
+    const ta = document.createElement('textarea');
+    ta.className = 'scan-sql';
+    ta.spellcheck = false;
+    ta.setAttribute('aria-label', 'Üretilen SQL');
+    ta.value = state.genSql || '';
+    ta.placeholder = 'Tablo seçip "SQL Üret"e basın.';
+    if (!candidates.length) {
+      ta.placeholder = 'Bu veritabanında ilişkisi/tahmini olan tablo yok.';
+      genBtn.disabled = true;
+    }
+
+    const actRow = el('div', 'row');
+    const gotoBtn = el('button', null, 'SQL sekmesine aktar');
+    const copyBtn = el('button', null, 'Kopyala');
+    actRow.appendChild(gotoBtn);
+    actRow.appendChild(copyBtn);
+
+    genBtn.addEventListener('click', async () => {
+      const table = tableSel.value;
+      if (!table) return;
+      genBtn.disabled = true;
+      status.className = 'form-status busy';
+      status.textContent = 'Üretiliyor…';
+      try {
+        const r = await postJson('/api/sqlgen', {
+          connection: connSel.value,
+          database: state.database || dbSel.value || null,
+          table,
+          depth: Number(depthSel.value),
+          limit: Number(limitEl.value || 0),
+          includePredictions: predChk.checked,
+        });
+        state.genSql = r.sql || '';
+        state.genTable = r.table || table;
+        ta.value = state.genSql;
+        status.className = 'form-status ok';
+        status.textContent = `${r.joins} join (tahmin: ${r.predicted}) · tablolar: ${(r.tables || []).join(', ')}`;
+      } catch (err) {
+        status.className = 'form-status err';
+        status.textContent = err.message || String(err);
+      } finally {
+        genBtn.disabled = false;
+      }
+    });
+
+    gotoBtn.addEventListener('click', () => {
+      state.sqlText = ta.value || state.genSql || '';
+      state.sqlResult = null;
+      setTab('sql');
+    });
+    copyBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(ta.value);
+        status.className = 'form-status ok';
+        status.textContent = 'Panoya kopyalandı.';
+      } catch {
+        ta.select();
+        document.execCommand('copy');
+      }
+    });
+
+    wrap.appendChild(row);
+    wrap.appendChild(ta);
+    wrap.appendChild(actRow);
+    tabBody.appendChild(wrap);
   }
 
   function renderRelations(d) {

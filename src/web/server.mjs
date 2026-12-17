@@ -36,6 +36,7 @@ import {
   testConnection,
 } from '../config.mjs';
 import { getSchema, getTableDetail, clearSchemaCache, listDatabases } from './schema.mjs';
+import { generateSql } from './sqlgen.mjs';
 import { addRelation, deleteRelation, updateRelation, recordDetectedRelations, parseJoinRelations, saveRelations } from './relations.mjs';
 
 const ROOT = path.join(import.meta.dirname, '..', '..');
@@ -324,6 +325,45 @@ const server = http.createServer(async (req, res) => {
           })));
         }
         return sendJson(res, 200, { ok: true, found, saved });
+      } catch (err) {
+        return sendJson(res, 400, { error: err?.message || String(err) });
+      }
+    }
+
+    // AI'sız deterministik SQL üretimi: schema ilişkileri + tahminlerden türetir.
+    if (pathname === '/api/sqlgen' && req.method === 'POST') {
+      try {
+        const body = await readBody(req);
+        const connection = String(body?.connection || '').trim();
+        const table = String(body?.table || '').trim();
+        if (!connection) return sendJson(res, 400, { error: 'connection gerekli.' });
+        if (!table) return sendJson(res, 400, { error: 'table gerekli.' });
+
+        const schema = await getSchema(connection, body?.database || null);
+        const names = new Map(
+          (schema.tables || []).map((t) => [String(t.name).toUpperCase(), t.name]),
+        );
+        const canonical = names.get(table.toUpperCase());
+        if (!canonical) {
+          return sendJson(res, 400, { error: `Tablo bu veritabanında bulunamadı: ${table}` });
+        }
+        const inDb = (n) => names.has(String(n).toUpperCase());
+        const relations = (schema.relations || []).filter(
+          (r) => inDb(r.from) && inDb(r.to) && !r.targetMissing,
+        );
+        const predictions = (schema.predictions || []).filter(
+          (r) => inDb(r.from) && inDb(r.to),
+        );
+        const result = generateSql({
+          table: canonical,
+          relations,
+          predictions,
+          depth: body?.depth,
+          includePredictions: Boolean(body?.includePredictions),
+          limit: body?.limit,
+          maxJoins: body?.maxJoins,
+        });
+        return sendJson(res, 200, { ok: true, ...result, table: canonical });
       } catch (err) {
         return sendJson(res, 400, { error: err?.message || String(err) });
       }
