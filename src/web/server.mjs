@@ -44,7 +44,8 @@ const PUBLIC_DIR = path.join(ROOT, 'public');
 const PKG = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 
 const PORT = Number(process.env.PORT) || 7788;
-const HOST = process.env.HOST || '127.0.0.1';
+// LAN erişimi için tüm arabirimlerde dinle (HOST env ile daraltılabilir, örn. 127.0.0.1).
+const HOST = process.env.HOST || '0.0.0.0';
 
 const GITHUB_URL = 'https://github.com/engintalay/databaseMCP';
 

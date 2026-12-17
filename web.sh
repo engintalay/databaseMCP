@@ -3,7 +3,7 @@
 # web.sh — databaseMCP yerel web arayüzünü yönetir.
 #
 # Kullanım:
-#   ./web.sh start     Arayüzü arka planda başlatır (varsayılan: 127.0.0.1:7788)
+#   ./web.sh start     Arayüzü arka planda başlatır (varsayılan: 0.0.0.0:7788 — LAN)
 #   ./web.sh stop      Arayüzü durdurur
 #   ./web.sh status    Çalışıp çalışmadığını gösterir
 #   ./web.sh restart   Durdurup yeniden başlatır
@@ -11,14 +11,14 @@
 #
 # Ortam değişkenleri:
 #   PORT   Varsayılan 7788
-#   HOST   Varsayılan 127.0.0.1
+#   HOST   Varsayılan 0.0.0.0 (yerel ağdan erişim için; daraltmak için HOST=127.0.0.1)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
 PORT="${PORT:-7788}"
-HOST="${HOST:-127.0.0.1}"
+HOST="${HOST:-0.0.0.0}"
 PID_FILE="$ROOT/output/web.pid"
 LOG_FILE="$ROOT/output/web.log"
 ENTRY="src/web/server.mjs"
