@@ -1165,7 +1165,7 @@
     const data = await res.json();
     if (!res.ok || data.error) throw new Error(data.error || 'Tablo detayı alınamadı');
     const detail = {
-      columns: (data.columns || []).map((c) => c.name),
+      columns: (data.columns || []).map((c) => ({ name: c.name, type: c.type || '' })),
       indexes: data.indexes || [],
     };
     state.genDetails[table] = detail;
@@ -1307,9 +1307,11 @@
         const list = el('div', 'gen-chips');
         added.forEach((c, idx) => {
           const chip = el('span', 'gen-chip');
+          const colObj = detail.columns.find((x) => (x.name || x) === c.column);
+          const isNum = colObj?.type && /^(int|integer|smallint|tinyint|bigint|numeric|decimal|float|double|real|money|smallmoney|bit)\b/i.test(colObj.type);
           const txt = String(c.op || '').startsWith('IS')
             ? `${c.column} ${c.op}`
-            : `${c.column} ${c.op || '='} '${c.value ?? ''}'`;
+            : (isNum ? `${c.column} ${c.op || '='} ${c.value ?? ''}` : `${c.column} ${c.op || '='} '${c.value ?? ''}'`);
           chip.appendChild(document.createTextNode(txt));
           const x = el('button', 'mini', '×');
           x.title = 'Kriteri kaldır';
@@ -1332,8 +1334,8 @@
       colSel.appendChild(empty);
       for (const c of detail.columns) {
         const o = document.createElement('option');
-        o.value = c;
-        o.textContent = c;
+        o.value = c.name || c;
+        o.textContent = c.type ? `${c.name || c} (${c.type})` : (c.name || c);
         colSel.appendChild(o);
       }
 
@@ -1350,6 +1352,12 @@
       valEl.type = 'text';
       valEl.placeholder = 'değer (IN için: a, b, c)';
       valEl.setAttribute('aria-label', 'Değer');
+      const NUMERIC_RE_UI = /^(int|integer|smallint|tinyint|bigint|numeric|decimal|float|double|real|money|smallmoney|bit)\b/i;
+      colSel.addEventListener('change', () => {
+        const colObj = detail.columns.find((c) => (c.name || c) === colSel.value);
+        const isNum = colObj?.type && NUMERIC_RE_UI.test(colObj.type);
+        valEl.placeholder = isNum ? 'sayı (tırnaksız yazılır)' : 'değer (IN için: a, b, c)';
+      });
       opSel.addEventListener('change', () => {
         valEl.disabled = opSel.value.startsWith('IS');
       });
@@ -1419,8 +1427,8 @@
         const d = await loadGenDetail(t);
         for (const c of d.columns) {
           const o = document.createElement('option');
-          o.value = c;
-          o.textContent = c;
+          o.value = c.name || c;
+          o.textContent = c.type ? `${c.name || c} (${c.type})` : (c.name || c);
           colSel.appendChild(o);
         }
       } catch { /* tablo detayı alınamazsa boş kalır */ }

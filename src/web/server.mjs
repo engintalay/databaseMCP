@@ -402,10 +402,14 @@ const server = http.createServer(async (req, res) => {
         // Seçilen tabloların kolon + indeks bilgisi (kriter doğrulama, ORGOID, indeks ipucu).
         const columnsByTable = {};
         const indexesByTable = {};
+        const typesByTable = {};
         for (const t of tables) {
           try {
             const detail = await getTableDetail(connection, t, database);
             columnsByTable[t] = (detail.columns || []).map((c) => c.name);
+            typesByTable[t] = Object.fromEntries(
+              (detail.columns || []).map((c) => [String(c.name).toUpperCase(), c.type || '']),
+            );
             indexesByTable[t] = (detail.indexes || []).map((i) => ({
               name: i.name,
               columns: i.columns || [],
@@ -413,6 +417,7 @@ const server = http.createServer(async (req, res) => {
           } catch {
             columnsByTable[t] = [];
             indexesByTable[t] = [];
+            typesByTable[t] = {};
           }
         }
 
@@ -443,6 +448,7 @@ const server = http.createServer(async (req, res) => {
           limit: body?.limit,
           columnsByTable,
           indexesByTable,
+          typesByTable,
           joinType: body?.joinType,
           joinTypesByTable: body?.joinTypesByTable || {},
         });

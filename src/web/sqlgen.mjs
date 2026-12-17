@@ -344,22 +344,50 @@ export function suggestForError(errMsg, sql, metaByTable = {}) {
 
 const VALID_OPS = new Set(['=', '<>', '>', '<', '>=', '<=', 'LIKE', 'IN', 'IS NULL', 'IS NOT NULL']);
 
+/** Tip metninden baz tipi alır: "numeric(38,38)" -> "numeric". */
+function baseType(t) {
+  return String(t || '').toLowerCase().split('(')[0].trim();
+}
+
+const NUMERIC_TYPES = new Set([
+  'int', 'integer', 'smallint', 'tinyint', 'bigint', 'numeric', 'decimal',
+  'float', 'double', 'real', 'money', 'smallmoney', 'bit',
+]);
+
+const NUMERIC_RE = /^-?\d+(\.\d+)?$/;
+
+/** Değerin sayısal kolona uygun olup olmadığını söyler. */
+function isNumericValue(v) {
+  return NUMERIC_RE.test(String(v).trim());
+}
+
 /** Literal değeri SQL string literaline çevirir (tek tırnak kaçışlı). */
 function sqlLiteral(v) {
   return `'${String(v).replace(/'/g, "''")}'`;
 }
 
+/**
+ * Kolon tipine göre literal biçimlendirir: sayısal tipler tırnaksız,
+ * diğerleri (char/varchar/datetime/...) tırnaklı.
+ */
+function formatLiteral(v, typeBase) {
+  const s = String(v).trim();
+  if (NUMERIC_TYPES.has(typeBase) && isNumericValue(s)) return s;
+  return sqlLiteral(s);
+}
+
 /** Tek kriteri WHERE koşuluna çevirir. */
-function criterionSql(alias, col, op, value) {
+function criterionSql(alias, col, op, value, typeBase = '') {
   const o = String(op || '=').toUpperCase();
   if (o === 'IS NULL' || o === 'IS NOT NULL') return `${alias}.${col} ${o}`;
   if (o === 'IN') {
     const vals = String(value || '').split(',').map((s) => s.trim()).filter(Boolean);
     if (!vals.length) return null;
-    return `${alias}.${col} IN (${vals.map(sqlLiteral).join(', ')})`;
+    return `${alias}.${col} IN (${vals.map((v) => formatLiteral(v, typeBase)).join(', ')})`;
   }
   if (value === undefined || value === null || String(value).trim() === '') return null;
-  return `${alias}.${col} ${o} ${sqlLiteral(value)}`;
+  if (o === 'LIKE') return `${alias}.${col} LIKE ${sqlLiteral(value)}`;
+  return `${alias}.${col} ${o} ${formatLiteral(value, typeBase)}`;
 }
 
 /**
@@ -387,6 +415,7 @@ export function buildCustomSql({
   limit = 100,
   columnsByTable = {},
   indexesByTable = {},
+  typesByTable = {},
   joinType = 'left',
   joinTypesByTable = {},
 } = {}) {
@@ -402,8 +431,13 @@ export function buildCustomSql({
 
   const colSet = (name) => new Set(
     (columnsByTable[name] || columnsByTable[String(name).toUpperCase()] || [])
-      .map((c) => String(c).toUpperCase()),
+      .map((c) => String(c?.name || c).toUpperCase()),
   );
+
+  const colType = (table, col) => {
+    const m = typesByTable?.[table] || typesByTable?.[String(table).toUpperCase()] || {};
+    return baseType(m[String(col).toUpperCase()] || '');
+  };
 
   // Grafik kenarları (yön bağımsız gezilebilir).
   const adjacency = new Map();
@@ -532,7 +566,19 @@ export function buildCustomSql({
         warnings.push(`Geçersiz operatör atlandı: ${aliasInfo.name}.${col} ${op}`);
         continue;
       }
-      const sql = criterionSql(aliasInfo.alias, col, op, c?.value);
+      const typeBase = colType(aliasInfo.name, col);
+      // Sayısal kolonda geçersiz değer uyarıyla atlanır (SQL hatası üretmez).
+      if (NUMERIC_TYPES.has(typeBase) && op !== 'IS NULL' && op !== 'IS NOT NULL' && op !== 'LIKE') {
+        const rawVals = op === 'IN'
+          ? String(c?.value || '').split(',').map((s) => s.trim()).filter(Boolean)
+          : [c?.value];
+        const bad = rawVals.find((v) => v !== undefined && v !== null && String(v).trim() !== '' && !isNumericValue(v));
+        if (bad !== undefined) {
+          warnings.push(`Sayısal kolon ${aliasInfo.name}.${col} (${typeBase}) için geçersiz değer atlandı: '${bad}'`);
+          continue;
+        }
+      }
+      const sql = criterionSql(aliasInfo.alias, col, op, c?.value, typeBase);
       if (!sql) continue;
       whereLines.push(sql);
       const idxs = indexesByTable[aliasInfo.name] || indexesByTable[tableName] || [];
