@@ -321,11 +321,22 @@ function loadConfig() {
 }
 
 /**
+ * Bağlantı tipine göre varsayılan karakter kümesini (kod seti) döndürür.
+ * Sybase ASE varsayılanı cp1254 (Türkçe), diğerleri UTF-8'dir.
+ * @param {string} [type]
+ * @returns {string}
+ */
+function defaultCharset(type) {
+  return type === 'sybase' ? 'cp1254' : 'UTF-8';
+}
+
+/**
  * Şifreli şifreyi çözerek bağlantı nesnesini döndürür.
  *
  * Ayrıca sürücülerin beklediği alan adlarını normalize eder:
  *   - `database` -> `dbname` (Sybase sarmalısı `dbname` bekler)
  *   - `user`     -> `username`
+ *   - `charset`  -> tip yoksa varsayılan (sybase: cp1254, diğerleri: UTF-8)
  * Böylece config'te tek bir alan adı yeterlidir.
  *
  * @param {object} conn
@@ -341,6 +352,9 @@ function resolveConnection(conn) {
   }
   if (!resolved.username && resolved.user) {
     resolved.username = resolved.user;
+  }
+  if (!resolved.charset) {
+    resolved.charset = defaultCharset(resolved.type);
   }
   return resolved;
 }
@@ -429,6 +443,7 @@ function idInUse(data, id, exceptName) {
  * @param {number|string} input.port
  * @param {string} input.dbname
  * @param {string} input.username
+ * @param {string} [input.charset]     kod seti (varsayılan: sybase cp1254, diğerleri UTF-8)
  * @param {string} [input.password]    boş bırakılırsa mevcut şifre korunur
  * @returns {object} kaydedilen bağlantının şifresiz görünümü
  */
@@ -460,6 +475,8 @@ function saveConnection(input = {}) {
   const username = String(input.username ?? input.user ?? '').trim();
   if (!username) throw new Error('Kullanıcı adı (username) zorunlu.');
 
+  const charset = String(input.charset ?? '').trim() || defaultCharset(type);
+
   const originalName = input.originalName ? String(input.originalName).trim() : name;
   const existing = findConnection(data, originalName);
 
@@ -486,6 +503,7 @@ function saveConnection(input = {}) {
     port,
     dbname,
     username,
+    charset,
     environment,
   };
 
@@ -557,6 +575,7 @@ async function testConnection(input = {}) {
   if (input.port) merged.port = Number(input.port);
   if (input.dbname || input.database) merged.dbname = input.dbname || input.database;
   if (input.username || input.user) merged.username = input.username || input.user;
+  if (input.charset) merged.charset = input.charset;
   if (typeof input.password === 'string' && input.password !== '') {
     merged.password = input.password;
   }
@@ -606,6 +625,7 @@ async function testConnection(input = {}) {
 export {
   loadConfig,
   resolveConnection,
+  defaultCharset,
   globalConfigPath,
   projectConfigPath,
   DEFAULT_CONFIG_PATH,

@@ -38,6 +38,37 @@ const JAR_PATH = path.join(
 const SYBASE_PORT = 5000;
 
 /**
+ * Sybase JDBC köprüsü (JavaSybaseLink), bağlantı özelliklerini çalışma
+ * dizinindeki `sybaseConfig.properties` dosyasından okur (MyProperties) ve
+ * JDBC sürücüsüne geçirir. Karakter kümesini (CHARSET) buraya yazarak
+ * Türkçe (cp1254) verinin doğru çözülmesini sağlarız. Dosya yoksa sürücü
+ * varsayılanı (Latin-1) kullanılır ve ğ/ş/İ gibi karakterler '?' olur.
+ *
+ * Not: köprü jar'ı dosyayı CWD'den okur; aynı süreçteki tüm Sybase
+ * bağlantıları bu dosyayı paylaşır. Uygulamada tüm Sybase bağlantıları
+ * cp1254 olduğundan bu kabul edilebilir.
+ * @param {string} charset
+ */
+function writeSybaseConfig(charset) {
+  const file = path.join(process.cwd(), 'sybaseConfig.properties');
+  const content = `CHARSET=${charset}\n`;
+  try {
+    let current = '';
+    try {
+      current = fs.readFileSync(file, 'utf8');
+    } catch {
+      /* dosya yok */
+    }
+    if (current === content) return;
+    const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmp, content, 'utf8');
+    fs.renameSync(tmp, file);
+  } catch {
+    /* yazılamazsa sürücü varsayılanı kullanılır */
+  }
+}
+
+/**
  * Sorgu zaman aşımı (ms). Erişilemeyen bir sunucuda Java köprüsü sonsuza kadar
  * asılı kaldığı için varsayılan olarak 30 sn'de kesilir.
  * DATABASEMCP_QUERY_TIMEOUT_MS ile değiştirilebilir.
@@ -106,6 +137,7 @@ class SybaseManager {
       dbname: c.dbname,
       username: c.username,
       password: c.password,
+      charset: c.charset || 'cp1254',
       jarPath: JAR_PATH,
       max: c.poolMax || 5,
       min: 0, // başlatmada bağlantı açma (yavaş/hataya açık başlatmayı önler)
@@ -114,6 +146,9 @@ class SybaseManager {
     if (!fs.existsSync(JAR_PATH)) {
       throw new Error(`Sybase köprü jar'ı bulunamadı: ${JAR_PATH}`);
     }
+
+    // JDBC köprüsüne karakter kümesini ilet (Türkçe cp1254).
+    writeSybaseConfig(DBInfos[0].charset);
 
     this.jarPath = JAR_PATH;
     this.sybase = new SyBase(DBInfos);

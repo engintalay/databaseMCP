@@ -21,6 +21,11 @@ async function withClient(conn, fn) {
   });
   await client.connect();
   try {
+    // Kod seti verilmişse (varsayılan UTF-8 dışında) istemci kodlamasını ayarla.
+    const charset = conn.charset;
+    if (charset && !/^utf-?8$/i.test(charset)) {
+      await client.query(`SET client_encoding TO '${String(charset).replace(/'/g, "''")}'`);
+    }
     return await fn(client);
   } finally {
     await client.end();

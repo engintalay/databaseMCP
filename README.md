@@ -126,10 +126,14 @@ yine de Git'e düşmez (bkz. `.gitignore`). Örnek yapı için
 
 ```jsonc
 {
-  "test":  { "connections": { "bağlantı_adi": { "type": "pg", "host": "...", "port": 5432, "database": "...", "user": "...", "id": "bağlantı-uuid", "environment": "test" } } },
-  "prod":  { "connections": { "bağlantı_adi": { "type": "sybase", "host": "...", "port": 5000, "dbname": "...", "username": "...", "id": "bağlantı-uuid", "environment": "prod" } } }
+  "test":  { "connections": { "bağlantı_adi": { "type": "pg", "host": "...", "port": 5432, "database": "...", "user": "...", "charset": "UTF-8", "id": "bağlantı-uuid", "environment": "test" } } },
+  "prod":  { "connections": { "bağlantı_adi": { "type": "sybase", "host": "...", "port": 5000, "dbname": "...", "username": "...", "charset": "cp1254", "id": "bağlantı-uuid", "environment": "prod" } } }
 }
 ```
+
+`charset` (kod seti) alanı isteğe bağlıdır; verilmezse `sybase` için `cp1254`, diğer tipler
+için `UTF-8` kullanılır. Sybase'de değer JDBC köprüsüne `sybaseConfig.properties` üzerinden
+iletilir; PostgreSQL'de `client_encoding` olarak uygulanır.
 
 Yukarıdaki örnek **şifresiz**dir ve başkalarıyla paylaşılabilir. Şifreler `id` alanıyla
 eşleştiği `dbpassword.json` dosyasına yazılır:

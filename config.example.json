@@ -9,7 +9,8 @@
         "user": "kullanici",
         "ssl": false,
         "id": "ornek-pg-test",
-        "environment": "test"
+        "environment": "test",
+        "charset": "UTF-8"
       },
       "ornek_sybase_test": {
         "type": "sybase",
@@ -18,7 +19,8 @@
         "dbname": "ornek_db",
         "username": "kullanici",
         "id": "ornek-sybase-test",
-        "environment": "test"
+        "environment": "test",
+        "charset": "cp1254"
       }
     }
   },
@@ -32,7 +34,8 @@
         "user": "okuyucu",
         "ssl": true,
         "id": "ornek-pg-prod",
-        "environment": "prod"
+        "environment": "prod",
+        "charset": "UTF-8"
       }
     }
   }

@@ -29,6 +29,7 @@ import path from 'node:path';
 import {
   loadConfig,
   resolveConnection,
+  defaultCharset,
   saveConnection,
   deleteConnection,
   testConnection,
@@ -99,6 +100,7 @@ function listConnections() {
     port: c.port,
     database: c.database || c.dbname || null,
     username: c.username || c.user || null,
+    charset: c.charset || defaultCharset(c.type),
     hasPassword: typeof c.password === 'string' && c.password !== '',
   }));
 }

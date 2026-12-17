@@ -124,6 +124,7 @@
       td(`${c.host || '—'}:${c.port || '—'}`);
       td(c.database || '—');
       td(c.username || '—');
+      td(c.charset || '—');
       td(c.hasPassword ? '••••' : 'yok');
 
       const act = document.createElement('td');
@@ -153,6 +154,7 @@
     $('cf-port').value = c?.port || (c?.type === 'pg' ? 5432 : 4300);
     $('cf-dbname').value = c?.database || '';
     $('cf-username').value = c?.username || '';
+    $('cf-charset').value = c?.charset || (c?.type === 'pg' ? 'UTF-8' : 'cp1254');
     $('cf-password').value = '';
     $('cf-password').placeholder = c?.hasPassword
       ? 'Değiştirmek için girin (kayıtlı)'
@@ -178,6 +180,7 @@
       port: Number($('cf-port').value),
       dbname: $('cf-dbname').value.trim(),
       username: $('cf-username').value.trim(),
+      charset: $('cf-charset').value.trim(),
       password: $('cf-password').value,
     };
   }
@@ -1085,9 +1088,14 @@
   $('conn-form').addEventListener('submit', saveConnForm);
   $('cf-test').addEventListener('click', testConnForm);
   $('cf-type').addEventListener('change', () => {
+    const type = $('cf-type').value;
     const port = $('cf-port');
     if (!port.value || port.value === '4300' || port.value === '5432') {
-      port.value = $('cf-type').value === 'pg' ? 5432 : 4300;
+      port.value = type === 'pg' ? 5432 : 4300;
+    }
+    const charset = $('cf-charset');
+    if (!charset.value || charset.value === 'cp1254' || charset.value === 'UTF-8') {
+      charset.value = type === 'pg' ? 'UTF-8' : 'cp1254';
     }
   });
 

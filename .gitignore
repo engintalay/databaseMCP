@@ -16,5 +16,8 @@ output/
 *.bak
 .DS_Store
 
+# Sybase JDBC köprüsü için üretilen karakter kümesi dosyası (runtime)
+sybaseConfig.properties
+
 # Serena (yerel araç durumu)
 .serena/
