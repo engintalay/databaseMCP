@@ -1175,10 +1175,11 @@
 
     wrap.appendChild(el('div', 'section-label', 'Dinamik SQL üret (AI yok)'));
     wrap.appendChild(el('div', 'hint',
-      'Sorguya dahil edilecek tabloları seçin; sistem ilişki grafiğinde aralarında ' +
-      'bağlantı (ara tablolar dahil) kurmaya çalışır. Bağlantı kurulamazsa uyarı verir ' +
-      've elle ilişki tanımlamanızı ister. Alan bazında kriter girilebilir; indeksli ' +
-      'kolonlarda indeks ipucu üretilen SQL\'e yorum olarak eklenir. Sorgu çalıştırılmaz.'));
+      'Tabloları tek tek "Ekle" ile ekleyin (chip\'teki × kaldırır); sistem ilişki ' +
+      'grafiğinde aralarında bağlantı (ara tablolar dahil) kurmaya çalışır. Bağlantı ' +
+      'kurulamazsa uyarı verir ve elle ilişki tanımlamanızı ister. Her tabloda kolon ' +
+      'seçip "Kriter Ekle" ile kriter eklenir; indeksli kolonlarda indeks ipucu SQL\'e ' +
+      'yorum olarak düşer. Sorgu çalıştırılmaz.'));
 
     const s = state.schema;
     if (!s) {
@@ -1186,11 +1187,11 @@
       return;
     }
 
-    /* --- tablo seçimi --- */
+    /* --- tablo ekleme (tek tek) --- */
     const pickPanel = el('div', 'gen-panel');
-    const pickTitle = el('div', 'gen-table-name', `Sorgu tabloları (${state.genTables.length} seçili)`);
-    pickTitle.appendChild(el('span', 'hint', ' — Ctrl/⌘ ile çoklu seçim'));
+    const pickTitle = el('div', 'gen-table-name', `Sorgu tabloları (${state.genTables.length} ekli)`);
     pickPanel.appendChild(pickTitle);
+    pickPanel.appendChild(el('div', 'hint', 'Arama ile filtreleyin, listeden bir tablo seçip "Ekle"ye basın. Eklenen tablo aşağıda chip olarak görünür; × ile kaldırılır.'));
 
     const filterEl = el('input', 'gen-filter');
     filterEl.type = 'search';
@@ -1198,20 +1199,28 @@
     filterEl.value = state.genFilter || '';
     filterEl.setAttribute('aria-label', 'Tablo ara');
 
-    const multi = el('select', 'gen-multi');
-    multi.multiple = true;
-    multi.size = 10;
-    multi.setAttribute('aria-label', 'Tablolar');
+    const pickSel = el('select', 'gen-multi');
+    pickSel.size = 8;
+    pickSel.setAttribute('aria-label', 'Eklenecek tablo');
+
     function fillOptions() {
       const f = (state.genFilter || '').toUpperCase();
-      multi.innerHTML = '';
+      pickSel.innerHTML = '';
+      let count = 0;
       for (const t of (s.tables || [])) {
+        if (state.genTables.includes(t.name)) continue;
         if (f && !t.name.toUpperCase().includes(f)) continue;
         const o = document.createElement('option');
         o.value = t.name;
         o.textContent = t.name + (t.documented ? '  ✓' : '');
-        if (state.genTables.includes(t.name)) o.selected = true;
-        multi.appendChild(o);
+        pickSel.appendChild(o);
+        count += 1;
+      }
+      if (!count) {
+        const o = document.createElement('option');
+        o.value = '';
+        o.textContent = '(eklenebilir tablo yok)';
+        pickSel.appendChild(o);
       }
     }
     fillOptions();
@@ -1219,15 +1228,22 @@
       state.genFilter = filterEl.value;
       fillOptions();
     });
-    multi.addEventListener('change', async () => {
-      state.genTables = [...multi.selectedOptions].map((o) => o.value);
+
+    async function addGenTable(name) {
+      if (!name || state.genTables.includes(name)) return;
+      state.genTables.push(name);
       state.genSql = null;
       state.genResult = null;
-      for (const t of state.genTables) {
-        try { await loadGenDetail(t); } catch { /* detay yoksa kriter kolonsuz kalır */ }
-      }
+      try { await loadGenDetail(name); } catch { /* detay alınamazsa kolonlar boş kalır */ }
       renderTab();
-    });
+    }
+
+    const pickRow = el('div', 'gen-crit');
+    const addTableBtn = el('button', 'primary', 'Ekle');
+    addTableBtn.addEventListener('click', () => addGenTable(pickSel.value));
+    pickSel.addEventListener('dblclick', () => addGenTable(pickSel.value));
+    pickRow.appendChild(pickSel);
+    pickRow.appendChild(addTableBtn);
 
     const chips = el('div', 'gen-chips');
     for (const t of state.genTables) {
@@ -1244,14 +1260,14 @@
       chip.appendChild(x);
       chips.appendChild(chip);
     }
-    if (!state.genTables.length) chips.appendChild(el('span', 'hint', 'Henüz tablo seçilmedi.'));
+    if (!state.genTables.length) chips.appendChild(el('span', 'hint', 'Henüz tablo eklenmedi.'));
 
     pickPanel.appendChild(filterEl);
-    pickPanel.appendChild(multi);
+    pickPanel.appendChild(pickRow);
     pickPanel.appendChild(chips);
     wrap.appendChild(pickPanel);
 
-    /* --- kriter panelleri --- */
+    /* --- kriter panelleri: kolon seç -> Kriter Ekle --- */
     const OPS = ['=', '<>', '>', '<', '>=', '<=', 'LIKE', 'IN', 'IS NULL', 'IS NOT NULL'];
     for (const table of state.genTables) {
       const detail = state.genDetails[table] || { columns: [], indexes: [] };
@@ -1263,70 +1279,78 @@
       }
       panel.appendChild(head);
 
-      if (!state.genCriteria[table]?.length) {
-        state.genCriteria[table] = [{ column: '', op: '=', value: '' }];
+      const added = state.genCriteria[table] || (state.genCriteria[table] = []);
+      if (!added.length) {
+        panel.appendChild(el('div', 'hint', 'Henüz kriter yok; aşağıdan kolon seçip "Kriter Ekle"ye basın.'));
+      } else {
+        const list = el('div', 'gen-chips');
+        added.forEach((c, idx) => {
+          const chip = el('span', 'gen-chip');
+          const txt = String(c.op || '').startsWith('IS')
+            ? `${c.column} ${c.op}`
+            : `${c.column} ${c.op || '='} '${c.value ?? ''}'`;
+          chip.appendChild(document.createTextNode(txt));
+          const x = el('button', 'mini', '×');
+          x.title = 'Kriteri kaldır';
+          x.addEventListener('click', () => {
+            added.splice(idx, 1);
+            renderTab();
+          });
+          chip.appendChild(x);
+          list.appendChild(chip);
+        });
+        panel.appendChild(list);
       }
-      const rows = state.genCriteria[table];
-      rows.forEach((row, idx) => {
-        const r = el('div', 'gen-crit');
-        const colSel = el('select');
-        colSel.setAttribute('aria-label', `${table} kolon`);
-        const empty = document.createElement('option');
-        empty.value = '';
-        empty.textContent = '(kolon seç)';
-        colSel.appendChild(empty);
-        for (const c of detail.columns) {
-          const o = document.createElement('option');
-          o.value = c;
-          o.textContent = c;
-          if (c === row.column) o.selected = true;
-          colSel.appendChild(o);
-        }
-        colSel.addEventListener('change', () => { row.column = colSel.value; });
 
-        const opSel = el('select');
-        opSel.setAttribute('aria-label', 'Operatör');
-        for (const op of OPS) {
-          const o = document.createElement('option');
-          o.value = op;
-          o.textContent = op;
-          if (op === row.op) o.selected = true;
-          opSel.appendChild(o);
-        }
-        opSel.addEventListener('change', () => {
-          row.op = opSel.value;
-          valEl.disabled = opSel.value.startsWith('IS');
-        });
+      const brow = el('div', 'gen-crit');
+      const colSel = el('select');
+      colSel.setAttribute('aria-label', `${table} kolon`);
+      const empty = document.createElement('option');
+      empty.value = '';
+      empty.textContent = '(kolon seç)';
+      colSel.appendChild(empty);
+      for (const c of detail.columns) {
+        const o = document.createElement('option');
+        o.value = c;
+        o.textContent = c;
+        colSel.appendChild(o);
+      }
 
-        const valEl = el('input');
-        valEl.type = 'text';
-        valEl.value = row.value || '';
-        valEl.placeholder = row.op === 'IN' ? "değer1, değer2" : 'değer';
-        valEl.disabled = String(row.op || '').startsWith('IS');
-        valEl.setAttribute('aria-label', 'Değer');
-        valEl.addEventListener('input', () => { row.value = valEl.value; });
+      const opSel = el('select');
+      opSel.setAttribute('aria-label', 'Operatör');
+      for (const op of OPS) {
+        const o = document.createElement('option');
+        o.value = op;
+        o.textContent = op;
+        opSel.appendChild(o);
+      }
 
-        const del = el('button', 'mini', '×');
-        del.title = 'Kriteri kaldır';
-        del.addEventListener('click', () => {
-          rows.splice(idx, 1);
-          if (!rows.length) rows.push({ column: '', op: '=', value: '' });
-          renderTab();
-        });
-
-        r.appendChild(colSel);
-        r.appendChild(opSel);
-        r.appendChild(valEl);
-        r.appendChild(del);
-        panel.appendChild(r);
+      const valEl = el('input');
+      valEl.type = 'text';
+      valEl.placeholder = 'değer (IN için: a, b, c)';
+      valEl.setAttribute('aria-label', 'Değer');
+      opSel.addEventListener('change', () => {
+        valEl.disabled = opSel.value.startsWith('IS');
       });
 
-      const addBtn = el('button', 'mini', '+ kriter');
-      addBtn.addEventListener('click', () => {
-        rows.push({ column: '', op: '=', value: '' });
+      const critStatus = el('span', 'form-status');
+      const addCritBtn = el('button', 'primary', 'Kriter Ekle');
+      addCritBtn.addEventListener('click', () => {
+        if (!colSel.value) {
+          critStatus.className = 'form-status err';
+          critStatus.textContent = 'Önce kolon seçin.';
+          return;
+        }
+        added.push({ column: colSel.value, op: opSel.value, value: valEl.disabled ? '' : valEl.value });
         renderTab();
       });
-      panel.appendChild(addBtn);
+
+      brow.appendChild(colSel);
+      brow.appendChild(opSel);
+      brow.appendChild(valEl);
+      brow.appendChild(addCritBtn);
+      brow.appendChild(critStatus);
+      panel.appendChild(brow);
       wrap.appendChild(panel);
     }
 
