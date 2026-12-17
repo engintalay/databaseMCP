@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -276,7 +277,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       if (conn.type === 'sybase') {
         const { SybaseManager } = await import('./db/sybase.mjs');
         const db = new SybaseManager([conn]);
-        result = await db.execute(conn.id, query, { debug: Boolean(debug) });
+        try {
+          result = await db.execute(conn.id, query, { debug: Boolean(debug) });
+        } finally {
+          // İstek başına kurulan yönetici: Java köprüsünü kapat.
+          db.close();
+        }
       } else if (conn.type === 'pg') {
         const { PgManager } = await import('./db/pg.mjs');
         const db = new PgManager(conn);
@@ -339,3 +345,22 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
+
+/**
+ * Kapanışta Sybase Java köprüsü çocuk süreçlerini sonlandır (yetim süreç
+ * birikmesini ve JZ0C0 "Connection is already closed" hatalarını önler).
+ */
+function killChildBridges() {
+  try {
+    spawnSync('pkill', ['-P', String(process.pid)], { stdio: 'ignore' });
+  } catch {
+    /* yut */
+  }
+}
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  process.on(sig, () => {
+    killChildBridges();
+    process.exit(0);
+  });
+}
+process.on('exit', killChildBridges);

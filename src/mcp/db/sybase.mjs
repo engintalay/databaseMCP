@@ -15,7 +15,6 @@
 
 import path from 'node:path';
 import fs from 'node:fs';
-import { execFile } from 'node:child_process';
 import SyBase from 'node-sybase';
 import { withNoProxy } from './proxy.mjs';
 
@@ -121,7 +120,49 @@ function quietConsole(fn) {
 }
 
 /**
- * Sybase sarmalısı. Başlatmada bağlantı açmaz (min:0); ilk sorguda açar.
+ * Ölü JDBC bağlantısını gösteren hata metinleri. Java köprüsü öldüğünde veya
+ * ağ koptuğunda sürücü bu hataları döndürür; havuzdaki istemci artık
+ * kullanılamaz.
+ */
+const DEAD_CONN_RE = /JZ0C0|JZ006|JZ00[0-9]|Connection is already closed|isn't connected|EPIPE|write after end|ECONNRESET|socket hang up/i;
+
+/** Hatanın ölü bağlantı kaynaklı olup olmadığını söyler. */
+function isDeadConnectionError(err) {
+  const msg = `${err?.message || err || ''}`;
+  return DEAD_CONN_RE.test(msg);
+}
+
+/** İstemcinin Java köprüsü hâlâ ayakta mı? */
+function isClientAlive(client) {
+  const proc = client?.javaDB;
+  if (!proc) return false;
+  if (proc.killed || proc.exitCode !== null) return false;
+  return client.connected !== false;
+}
+
+/**
+ * Havuzdan bir istemciyi yok eder.
+ *
+ * node-sybase'ın `_destroy` fonksiyonu yalnızca `isConnected()` true iken
+ * resolve eder; ölü istemcide Promise sonsuza kadar asılı kalır ve
+ * generic-pool kapasitesi sızar (havuz tükenir, acquire kilitlenir). Bu
+ * yüzden yok etmeden önce bayrağı düzeltiriz; `disconnect()` zaten ölü
+ * süreçte no-op'tur.
+ * @param {object} pool - DBPool sarmalı
+ * @param {object} client
+ */
+function destroyClient(pool, client) {
+  if (!client) return;
+  try {
+    client.connected = true;
+    pool.pool.destroy(client).catch(() => {});
+  } catch {
+    /* yut */
+  }
+}
+
+/**
+ * Sybase sarmalısı. Başlatmada bağlantı açmaz (min:-1); ilk sorguda açar.
  * @param {Array<object>} connections - [{name, host, port, dbname, username, password, environment, poolMax}]
  */
 class SybaseManager {
@@ -140,7 +181,10 @@ class SybaseManager {
       charset: c.charset || 'cp1254',
       jarPath: JAR_PATH,
       max: c.poolMax || 5,
-      min: 0, // başlatmada bağlantı açma (yavaş/hataya açık başlatmayı önler)
+      // node-sybase `min: opts.min || 2` yazdığı için 0 geçersizdir (2'ye
+      // döner) ve her havuz açılışta 2 Java köprüsü başlatır. Negatif değer
+      // ön ısıtmayı tamamen kapatır; istemciler talep üzerine açılır.
+      min: -1,
     }));
 
     if (!fs.existsSync(JAR_PATH)) {
@@ -153,27 +197,60 @@ class SybaseManager {
     this.jarPath = JAR_PATH;
     this.sybase = new SyBase(DBInfos);
     this.timeoutMs = QUERY_TIMEOUT_MS;
-    // Zaman aşımında asılı Java process'ini hedefleyebilmek için bağlantı bilgisi.
-    this.connInfo = new Map(
-      DBInfos.map((c) => [c.name, { host: c.host, port: c.port }]),
-    );
+    // Bağlantı başına canlı istemciler (resetPool'da Java süreçlerini
+    // öldürebilmek için).
+    this.clients = new Map();
   }
 
   /**
-   * Zaman aşımına uğrayan bağlantının asılı Java köprüsünü öldürür ve
-   * havuzu temizler. Böylece sonraki sorgular ölü istemciye takılmaz.
+   * Havuzdaki istemcileri ve Java köprü süreçlerini kapatır. Havuz nesnesi
+   * korunur; sonraki acquire yeni istemci açar.
    * @param {string} name
    */
-  killHung(name) {
-    const info = this.connInfo.get(name);
-    if (info) {
-      // Java köprüsü komut satırı: java -jar ...JavaSybaseLink.jar <host> <port> ...
-      execFile('pkill', ['-f', `JavaSybaseLink.jar ${info.host} ${info.port}`], () => {});
+  resetPool(name) {
+    const old = this.sybase.DBPools?.[name];
+    // Havuzdaki tüm istemcilerin Java köprülerini öldür; aksi hâlde yetim
+    // süreçler birikir ve Sybase bağlantı limitini tüketir.
+    const tracked = this.clients.get(name);
+    if (tracked) {
+      for (const client of tracked) {
+        const pid = client?.javaDB?.pid;
+        if (pid) {
+          try {
+            process.kill(pid, 'SIGKILL');
+          } catch {
+            /* süreç zaten ölmüş olabilir */
+          }
+        }
+        client.connected = true; // _destroy'un asılı kalmasını önle
+      }
+      tracked.clear();
     }
-    const pool = this.sybase.DBPools?.[name];
-    if (pool?.pool && typeof pool.pool.clear === 'function') {
-      pool.pool.clear().catch(() => {});
+    if (old?.pool) {
+      try {
+        old.pool.clear().catch(() => {});
+      } catch {
+        /* yut */
+      }
     }
+  }
+
+  /**
+   * Zaman aşımına uğrayan istemcinin Java köprüsünü PID ile öldürür ve
+   * havuzu sıfırlar. Böylece sonraki sorgular ölü istemciye takılmaz.
+   * @param {string} name
+   * @param {object} [client]
+   */
+  killHung(name, client) {
+    const pid = client?.javaDB?.pid;
+    if (pid) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        /* süreç zaten ölmüş olabilir */
+      }
+    }
+    this.resetPool(name);
   }
 
   /** Bağlantı adlarını döndürür. */
@@ -187,24 +264,93 @@ class SybaseManager {
   }
 
   /**
+   * Havuzdan bir istemci alıp sorguyu çalıştırır. İstemci ölüyse havuza
+   * geri bırakılmaz, yok edilir.
+   * @param {string} name
+   * @param {string} sql
+   * @param {{client?:object}} holder - zaman aşımında PID'ye erişmek için
+   */
+  async executeOnce(name, sql, holder) {
+    const pool = this.sybase.DBPools[name];
+    if (!pool || typeof pool.pool?.acquire !== 'function') {
+      throw new Error(`Sybase bağlantısı bulunamadı: "${name}"`);
+    }
+    // Havuzda ölmüş istemci kalmış olabilir (köprü süreci dışarıdan
+    // öldürüldüğünde). Ölü istemciyle sorguya girmek callback hiç
+    // çağrılmadığı için 30 sn timeout'a kadar asılı kalır; bu yüzden
+    // istemciyi almadan önce canlılığını kontrol edip ölüyü atarız.
+    let client = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const candidate = await pool.pool.acquire();
+      if (isClientAlive(candidate)) {
+        client = candidate;
+        break;
+      }
+      destroyClient(pool, candidate);
+    }
+    if (!client) {
+      throw new Error('Sybase: kullanılabilir canlı bağlantı yok (köprü süreci kapalı).');
+    }
+    holder.client = client;
+    let tracked = this.clients.get(name);
+    if (!tracked) {
+      tracked = new Set();
+      this.clients.set(name, tracked);
+    }
+    tracked.add(client);
+    let dead = false;
+    try {
+      return await new Promise((resolve, reject) => {
+        try {
+          client.query(sql, (err, data) => (err ? reject(err) : resolve(data)));
+        } catch (err) {
+          reject(err);
+        }
+      });
+    } catch (err) {
+      dead = isDeadConnectionError(err) || !isClientAlive(client);
+      throw err;
+    } finally {
+      tracked.delete(client);
+      if (dead || !isClientAlive(client)) {
+        destroyClient(pool, client);
+      } else {
+        try {
+          pool.pool.release(client);
+        } catch {
+          /* yut */
+        }
+      }
+    }
+  }
+
+  /**
    * Raw exec (node-sybase). Promise -> (err, data).
+   * Ölü bağlantı hatasında havuz sıfırlanır ve sorgu bir kez yeniden denenir.
    * @param {string} name
    * @param {string} sql
    */
   execRaw(name, sql) {
-    return quietConsole(() => {
+    return quietConsole(async () => {
       if (!this.has(name)) {
-        return Promise.reject(new Error(`Sybase bağlantısı bulunamadı: "${name}"`));
+        throw new Error(`Sybase bağlantısı bulunamadı: "${name}"`);
       }
-      // node-sybase'ın SyBase.exec() metodu named pool için yanlışlıkla
-      // generic-pool nesnesi üzerinden .execute() çağırıyor ("pool.execute is
-      // not a function"). Bu yüzden doğrudan DBPool sarmalısının execute()
-      // metodunu kullanırız; o bir Promise döndürür ve sonucu resolver.
-      const pool = this.sybase.DBPools[name];
-      if (!pool || typeof pool.execute !== 'function') {
-        return Promise.reject(new Error(`Sybase bağlantısı bulunamadı: "${name}"`));
+      const run = () => {
+        const holder = {};
+        return withTimeout(
+          this.executeOnce(name, sql, holder),
+          this.timeoutMs,
+          () => this.killHung(name, holder.client),
+        );
+      };
+      try {
+        return await run();
+      } catch (err) {
+        if (!isDeadConnectionError(err)) throw err;
+        // Havuzdaki istemci ölmüş: havuzu yenile ve bir kez daha dene.
+        this.resetPool(name);
+        return await run();
       }
-      return withTimeout(pool.execute(sql), this.timeoutMs, () => this.killHung(name));
     });
   }
 
@@ -295,6 +441,18 @@ class SybaseManager {
       // sp_columns birden fazla result set döndürür; ilkini kullan.
       return normalizeResult(data);
     });
+  }
+
+  /**
+   * Tüm havuzları ve Java köprüsü süreçlerini kapatır. Kısa ömürlü
+   * (istek başına kurulan) yöneticilerde çağrılmazsa yetim `java` süreçleri
+   * birikir ve Sybase bağlantı limitini tüketir.
+   */
+  close() {
+    for (const name of this.listConnections()) {
+      this.resetPool(name);
+    }
+    this.clients.clear();
   }
 }
 

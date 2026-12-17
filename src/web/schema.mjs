@@ -488,6 +488,7 @@ function yamlRelations(db) {
         from: table,
         via: rel.via || null,
         to: rel.to,
+        toVia: rel.toVia || rel.via || null,
         confidence: rel.confidence || 'low',
         source: rel.source || 'tentative',
         note: rel.note || null,
@@ -584,10 +585,12 @@ export async function getSchema(connectionName, database) {
   const relations = yamlRelations(db);
   // YAML'da tanımlı bir ilişki (kesin ya da tahmin) canlı çıkarımla tekrarlanmasın.
   const knownKeys = new Set(
-    relations.map((r) => `${r.from}|${r.via || ''}|${r.to}`.toUpperCase()),
+    relations.map((r) => `${r.from}|${r.via || ''}|${r.to}|${r.toVia || r.via || ''}`.toUpperCase()),
   );
   const predictions = inferredRelations(tables, columnsByTable).filter(
-    (p) => !knownKeys.has(`${p.from}|${p.via || ''}|${p.to}`.toUpperCase()),
+    (p) => !knownKeys.has(
+      `${p.from}|${p.via || ''}|${p.to}|${p.toVia || p.via || ''}`.toUpperCase(),
+    ),
   );
 
   // schema.yaml belirli bir VT için yazılmıştır. Kaynak tablo seçili VT'de
@@ -657,6 +660,13 @@ export async function getTableDetail(connectionName, table, database) {
   const { db } = yamlForConnection(connectionName, conn);
   const def = db?.tables?.[table] || null;
 
+  // Sözlükten gelen kolon açıklamalarını canlı kolon listesine iliştir.
+  const yamlCols = def?.columns || {};
+  const columns = (detail.columns || []).map((c) => {
+    const y = yamlCols[c.name] || yamlCols[c.name.toUpperCase()];
+    return y?.desc ? { ...c, description: y.desc } : c;
+  });
+
   const data = {
     connection: connectionName,
     database: dbName,
@@ -668,12 +678,14 @@ export async function getTableDetail(connectionName, table, database) {
     relations: (def?.relationships || []).map((r) => ({
       via: r.via || null,
       to: r.to,
+      toVia: r.toVia || r.via || null,
       confidence: r.confidence || 'low',
       source: r.source || 'tentative',
       note: r.note || null,
       kind: r.source === 'verified' && r.confidence === 'high' ? 'verified' : 'prediction',
     })),
     ...detail,
+    columns,
   };
 
   detailCache.set(key, { at: Date.now(), data });
@@ -685,6 +697,14 @@ export function clearSchemaCache(connectionName, database) {
   if (!connectionName) {
     tableCache.clear();
     detailCache.clear();
+    // Önbellekteki yöneticilerin Java köprülerini kapat (yetim süreç bırakma).
+    for (const manager of managerCache.values()) {
+      try {
+        manager.close?.();
+      } catch {
+        /* yut */
+      }
+    }
     managerCache.clear();
     return;
   }
@@ -695,6 +715,19 @@ export function clearSchemaCache(connectionName, database) {
   for (const k of detailCache.keys()) {
     if (k.startsWith(prefix) && (!database || k.startsWith(`${prefix}${database}::`))) {
       detailCache.delete(k);
+    }
+  }
+  // Veritabanı belirtilmişse yalnızca o veritabanının yöneticisini kapat.
+  if (database) {
+    const key = `${connectionName}::${database}`;
+    const manager = managerCache.get(key);
+    if (manager) {
+      try {
+        manager.close?.();
+      } catch {
+        /* yut */
+      }
+      managerCache.delete(key);
     }
   }
 }

@@ -26,6 +26,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import {
   loadConfig,
   resolveConnection,
@@ -125,9 +126,14 @@ async function runQuery({ connection, database, query }) {
   if (conn.type === 'sybase') {
     const { SybaseManager } = await import('../mcp/db/sybase.mjs');
     const db = new SybaseManager([{ ...conn, dbname: dbName, name: conn.id }]);
-    result = isSelect
-      ? await db.query(conn.id, query, 0, { debug: true })
-      : await db.execute(conn.id, query, { debug: true });
+    try {
+      result = isSelect
+        ? await db.query(conn.id, query, 0, { debug: true })
+        : await db.execute(conn.id, query, { debug: true });
+    } finally {
+      // İstek başına kurulan yönetici: Java köprüsünü kapat, yetim süreç bırakma.
+      db.close();
+    }
   } else if (conn.type === 'pg') {
     const { PgManager } = await import('../mcp/db/pg.mjs');
     const db = new PgManager({ ...conn, database: dbName });
@@ -335,3 +341,24 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, HOST, () => {
   process.stdout.write(`databaseMCP web arayüzü: http://${HOST}:${PORT}\n`);
 });
+
+/**
+ * Kapanışta Sybase Java köprüsü çocuk süreçlerini de sonlandır. Aksi hâlde
+ * yetim `java -jar JavaSybaseLink.jar` süreçleri birikir ve sonraki
+ * başlatmalarda "Connection is already closed" (JZ0C0) hatalarına yol açar.
+ */
+function killChildBridges() {
+  try {
+    spawnSync('pkill', ['-P', String(process.pid)], { stdio: 'ignore' });
+  } catch {
+    /* yut */
+  }
+}
+
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  process.on(sig, () => {
+    killChildBridges();
+    process.exit(0);
+  });
+}
+process.on('exit', killChildBridges);

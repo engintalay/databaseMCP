@@ -590,19 +590,19 @@
       identity: c.identity ? 'YES' : '',
       pk: d.primaryKey && c.name.toUpperCase() === String(d.primaryKey).toUpperCase() ? 'PK' : '',
       idx: (idxByCol.get(c.name.toUpperCase()) || []).join(', '),
+      desc: c.description || '',
     }));
-    tabBody.appendChild(dataTable(
-      [
-        { key: 'pos', label: '#', num: true },
-        { key: 'name', label: 'Kolon' },
-        { key: 'type', label: 'Tip' },
-        { key: 'nullable', label: 'Nullable' },
-        { key: 'identity', label: 'Identity' },
-        { key: 'pk', label: 'Anahtar' },
-        { key: 'idx', label: 'İndeks' },
-      ],
-      rows,
-    ));
+    const cols = [
+      { key: 'pos', label: '#', num: true },
+      { key: 'name', label: 'Kolon' },
+      { key: 'type', label: 'Tip' },
+      { key: 'nullable', label: 'Nullable' },
+      { key: 'identity', label: 'Identity' },
+      { key: 'pk', label: 'Anahtar' },
+      { key: 'idx', label: 'İndeks' },
+    ];
+    if (rows.some((r) => r.desc)) cols.push({ key: 'desc', label: 'Açıklama' });
+    tabBody.appendChild(dataTable(cols, rows));
   }
 
   function renderIndexes(d) {
@@ -639,7 +639,12 @@
     row.appendChild(el('span', null, r.from));
     row.appendChild(el('span', 'arrow', '→'));
     row.appendChild(el('span', null, r.to));
-    if (r.via) row.appendChild(el('span', 'via', `(${r.via})`));
+    if (r.via) {
+      const label = r.toVia && r.toVia.toUpperCase() !== r.via.toUpperCase()
+        ? `(${r.via} → ${r.toVia})`
+        : `(${r.via})`;
+      row.appendChild(el('span', 'via', label));
+    }
     if (r.source) row.appendChild(el('span', 'src', r.source));
     if (r.targetMissing) {
       const b = el('span', 'tag missing', 'hedef yok');
@@ -688,6 +693,7 @@
         from: r.from,
         via: r.via,
         to: r.to,
+        toVia: r.toVia || r.via,
         confidence: 'high',
         source: 'verified',
         note: r.source === 'inferred' ? null : (r.note || null),
@@ -701,13 +707,26 @@
   function relationForm(d) {
     const wrap = el('div', 'rel-form');
     const row1 = el('div', 'row');
+
     const from = el('input');
     from.value = d.table;
     from.placeholder = 'Kaynak tablo';
     from.setAttribute('aria-label', 'Kaynak tablo');
-    const via = el('input');
-    via.placeholder = 'Kolon (örn. VERGINO)';
-    via.setAttribute('aria-label', 'Birleştirme kolonu');
+
+    // Kaynak kolon: seçili tablonun canlı kolonlarından seçilir.
+    const via = el('select');
+    via.setAttribute('aria-label', 'Kaynak kolon');
+    const viaEmpty = document.createElement('option');
+    viaEmpty.value = '';
+    viaEmpty.textContent = 'Kaynak kolon…';
+    via.appendChild(viaEmpty);
+    for (const c of (d.columns || [])) {
+      const o = document.createElement('option');
+      o.value = c.name;
+      o.textContent = c.name;
+      via.appendChild(o);
+    }
+
     const to = el('input');
     to.placeholder = 'Hedef tablo';
     to.setAttribute('list', 'rel-to-list');
@@ -719,9 +738,67 @@
       o.value = t.name;
       list.appendChild(o);
     }
+
+    // Hedef kolon: hedef tablo seçilince onun kolonları yüklenir.
+    const toVia = el('select');
+    toVia.setAttribute('aria-label', 'Hedef kolon');
+    toVia.disabled = true;
+    const toViaEmpty = document.createElement('option');
+    toViaEmpty.value = '';
+    toViaEmpty.textContent = 'Hedef kolon…';
+    toVia.appendChild(toViaEmpty);
+
+    async function loadTargetColumns() {
+      const name = to.value.trim();
+      toVia.innerHTML = '';
+      const empty = document.createElement('option');
+      empty.value = '';
+      empty.textContent = 'Hedef kolon…';
+      toVia.appendChild(empty);
+      if (!name) {
+        toVia.disabled = true;
+        return;
+      }
+      toVia.disabled = false;
+      try {
+        const qs = new URLSearchParams({ connection: connSel.value, table: name });
+        const database = state.database || dbSel.value || null;
+        if (database) qs.set('database', database);
+        const res = await fetch(`/api/table?${qs}`);
+        const data = await res.json();
+        if (!res.ok || data.error) throw new Error(data.error || 'Kolonlar alınamadı');
+        for (const c of (data.columns || [])) {
+          const o = document.createElement('option');
+          o.value = c.name;
+          o.textContent = c.name;
+          toVia.appendChild(o);
+        }
+        // Kaynak kolonla aynı adlı hedef kolon varsa otomatik seç.
+        const same = (data.columns || []).find(
+          (c) => c.name.toUpperCase() === via.value.toUpperCase(),
+        );
+        if (same) toVia.value = same.name;
+      } catch (err) {
+        const o = document.createElement('option');
+        o.value = '';
+        o.textContent = '(kolonlar alınamadı)';
+        toVia.appendChild(o);
+      }
+    }
+
+    to.addEventListener('change', loadTargetColumns);
+    via.addEventListener('change', () => {
+      if (!toVia.value) return;
+      const opt = [...toVia.options].find(
+        (o) => o.value.toUpperCase() === via.value.toUpperCase(),
+      );
+      if (opt) toVia.value = opt.value;
+    });
+
     row1.appendChild(from);
     row1.appendChild(via);
     row1.appendChild(to);
+    row1.appendChild(toVia);
     row1.appendChild(list);
 
     const row2 = el('div', 'row');
@@ -753,8 +830,10 @@
     row2.appendChild(status);
 
     const hint = el('div', 'hint',
-      'Kesin sayılması için source=verified + confidence=high gerekir. ' +
-      'Diğerleri tahmin olarak gösterilir; hiçbir işlem onlara dayanmaz.');
+      'Kaynak ve hedef kolonlar seçilir; aynı iki tablo arasında farklı kolon ' +
+      'çiftleriyle birden fazla ilişki tanımlanabilir. Kesin sayılması için ' +
+      'source=verified + confidence=high gerekir. Diğerleri tahmin olarak ' +
+      'gösterilir; hiçbir işlem onlara dayanmaz.');
 
     btn.addEventListener('click', async () => {
       btn.disabled = true;
@@ -766,6 +845,7 @@
           from: from.value.trim(),
           via: via.value.trim(),
           to: to.value.trim(),
+          toVia: toVia.value.trim() || via.value.trim(),
           confidence: conf.value,
           source: src.value,
           note: note.value.trim() || null,
@@ -906,8 +986,11 @@
       }
     };
 
-    for (const r of verified) drawEdge(r.from, r.to, false, r.via);
-    for (const r of preds) drawEdge(r.from, r.to, true, r.via);
+    const edgeLabel = (r) => (r.toVia && r.toVia.toUpperCase() !== String(r.via || '').toUpperCase()
+      ? `${r.via}→${r.toVia}`
+      : r.via);
+    for (const r of verified) drawEdge(r.from, r.to, false, edgeLabel(r));
+    for (const r of preds) drawEdge(r.from, r.to, true, edgeLabel(r));
 
     const drawNode = (label, x, y, center, pred, missing) => {
       const g = document.createElementNS(ns, 'g');

@@ -89,22 +89,27 @@ function relationLine(rel, indent) {
   const parts = [
     `via: ${yamlScalar(rel.via)}`,
     `to: ${yamlScalar(rel.to)}`,
-    `confidence: ${rel.confidence}`,
-    `source: ${rel.source}`,
   ];
+  // Hedef kolon kaynakla aynı değilse ayrıca yazılır.
+  if (rel.toVia && String(rel.toVia).toUpperCase() !== String(rel.via).toUpperCase()) {
+    parts.push(`toVia: ${yamlScalar(rel.toVia)}`);
+  }
+  parts.push(`confidence: ${rel.confidence}`, `source: ${rel.source}`);
   if (rel.note) parts.push(`note: ${JSON.stringify(rel.note)}`);
   return `${' '.repeat(indent)}- {${parts.join(', ')}}`;
 }
 
-/** Bir ilişki öğesinin metninden via/to çıkarır. */
+/** Bir ilişki öğesinin metninden via/to/toVia çıkarır. */
 function parseItem(text) {
   const via = /\bvia:\s*["']?([^"',}\s]+)/i.exec(text);
   const to = /\bto:\s*["']?([^"',}\s]+)/i.exec(text);
+  const toVia = /\btoVia:\s*["']?([^"',}\s]+)/i.exec(text);
   const source = /\bsource:\s*["']?([^"',}\s]+)/i.exec(text);
   const confidence = /\bconfidence:\s*["']?([^"',}\s]+)/i.exec(text);
   return {
     via: via ? via[1] : null,
     to: to ? to[1] : null,
+    toVia: toVia ? toVia[1] : null,
     source: source ? source[1] : null,
     confidence: confidence ? confidence[1] : null,
   };
@@ -217,9 +222,12 @@ export function applyRelationToYaml(text, rel) {
   const items = listItems(lines, relBlock);
   const same = items.find((it) => {
     const p = parseItem(it.text);
-    return p.via && p.to
-      && p.via.toUpperCase() === String(rel.via).toUpperCase()
-      && p.to.toUpperCase() === String(rel.to).toUpperCase();
+    if (!p.via || !p.to) return false;
+    const pToVia = p.toVia || p.via;
+    const rToVia = rel.toVia || rel.via;
+    return p.via.toUpperCase() === String(rel.via).toUpperCase()
+      && p.to.toUpperCase() === String(rel.to).toUpperCase()
+      && pToVia.toUpperCase() === String(rToVia).toUpperCase();
   });
 
   if (same) {
@@ -250,8 +258,9 @@ function normalizeRelation(input) {
   const from = String(input?.from || '').trim();
   const via = String(input?.via || '').trim();
   const to = String(input?.to || '').trim();
+  const toViaRaw = String(input?.toVia || '').trim();
   if (!from) throw new Error('Kaynak tablo (from) gerekli.');
-  if (!via) throw new Error('Birleştirme kolonu (via) gerekli.');
+  if (!via) throw new Error('Kaynak kolon (via) gerekli.');
   if (!to) throw new Error('Hedef tablo (to) gerekli.');
   if (from.toUpperCase() === to.toUpperCase()) {
     throw new Error('Kaynak ve hedef tablo aynı olamaz.');
@@ -268,6 +277,7 @@ function normalizeRelation(input) {
     from,
     via,
     to,
+    toVia: toViaRaw || via,
     confidence,
     source,
     note: input?.note ? String(input.note).trim() : null,
@@ -367,10 +377,10 @@ export function parseJoinRelations(sql) {
     if (!t1 || !t2) continue;
     if (t1.toUpperCase() === t2.toUpperCase()) continue;
     if (/^sys/i.test(t1) || /^sys/i.test(t2)) continue;
-    const key = `${t1}|${m[2]}|${t2}`.toUpperCase();
+    const key = `${t1}|${m[2]}|${t2}|${m[4]}`.toUpperCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ from: t1, via: m[2], to: t2 });
+    out.push({ from: t1, via: m[2], to: t2, toVia: m[4] });
   }
   return out;
 }
@@ -397,12 +407,16 @@ export function recordDetectedRelations({ connection, sql }) {
   for (const [table, def] of Object.entries(db?.tables || {})) {
     for (const rel of def?.relationships || []) {
       if (!rel?.to) continue;
-      existing.add(`${table}|${rel.via || ''}|${rel.to}`.toUpperCase());
+      existing.add(
+        `${table}|${rel.via || ''}|${rel.to}|${rel.toVia || rel.via || ''}`.toUpperCase(),
+      );
     }
   }
 
   const fresh = found.filter(
-    (r) => !existing.has(`${r.from}|${r.via}|${r.to}`.toUpperCase()),
+    (r) => !existing.has(
+      `${r.from}|${r.via}|${r.to}|${r.toVia || r.via}`.toUpperCase(),
+    ),
   );
   if (!fresh.length) return [];
 

@@ -593,13 +593,17 @@ async function testConnection(input = {}) {
     // Test için daha kısa zaman aşımı: yanlış şifre/erişilemeyen sunucu
     // kullanıcıyı 30 sn bekletmesin.
     db.timeoutMs = Number(process.env.DATABASEMCP_TEST_TIMEOUT_MS) || 10000;
-    const r = await db.query(name, 'SELECT @@version AS version', 1);
-    return {
-      ok: true,
-      type: 'sybase',
-      durationMs: Date.now() - startedAt,
-      server: r?.rows?.[0]?.version || null,
-    };
+    try {
+      const r = await db.query(name, 'SELECT @@version AS version', 1);
+      return {
+        ok: true,
+        type: 'sybase',
+        durationMs: Date.now() - startedAt,
+        server: r?.rows?.[0]?.version || null,
+      };
+    } finally {
+      db.close();
+    }
   }
 
   if (conn.type === 'pg') {

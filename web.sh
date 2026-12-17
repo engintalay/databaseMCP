@@ -73,6 +73,8 @@ stop() {
   fi
   local pid
   pid="$(cat "$PID_FILE")"
+  # Java köprüsü çocuk süreçlerini de kapat (yetim kalmasın).
+  pkill -P "$pid" 2>/dev/null || true
   kill "$pid" 2>/dev/null || true
   for _ in $(seq 1 20); do
     kill -0 "$pid" 2>/dev/null || break
@@ -81,6 +83,7 @@ stop() {
   if kill -0 "$pid" 2>/dev/null; then
     kill -9 "$pid" 2>/dev/null || true
   fi
+  pkill -P "$pid" 2>/dev/null || true
   rm -f "$PID_FILE"
   ok "Durduruldu (PID $pid)."
 }
