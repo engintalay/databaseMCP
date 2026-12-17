@@ -5,6 +5,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { loadConfig, resolveConnection } from '../config.mjs';
+import { recordDetectedRelations } from '../web/relations.mjs';
 
 const server = new Server(
   {
@@ -301,6 +302,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         result,
       };
       persistDebug(lastQueryDebug);
+
+      // JOIN ... ON eşleşmelerini schema.yaml'a "tespit edildi" olarak yaz.
+      try {
+        recordDetectedRelations({ connection: selectedConnName, sql: query });
+      } catch {
+        /* tespit yazımı sorgu sonucunu etkilemez */
+      }
 
       return ok({ result });
     } catch (err) {

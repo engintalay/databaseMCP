@@ -34,6 +34,7 @@ import {
   testConnection,
 } from '../config.mjs';
 import { getSchema, getTableDetail, clearSchemaCache, listDatabases } from './schema.mjs';
+import { addRelation, recordDetectedRelations } from './relations.mjs';
 
 const ROOT = path.join(import.meta.dirname, '..', '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -262,6 +263,16 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    if (pathname === '/api/relations' && req.method === 'POST') {
+      try {
+        const body = await readBody(req);
+        const saved = addRelation(body);
+        return sendJson(res, 200, { ok: true, relation: saved });
+      } catch (err) {
+        return sendJson(res, 400, { error: err?.message || String(err) });
+      }
+    }
+
     if (pathname === '/api/schema/refresh' && req.method === 'POST') {
       const body = await readBody(req).catch(() => ({}));
       clearSchemaCache(body?.connection || null, body?.database || null);
@@ -290,6 +301,12 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       try {
         lastQuery = await runQuery(body);
+        // JOIN ... ON eşleşmelerini schema.yaml'a "tespit edildi" olarak yaz.
+        try {
+          recordDetectedRelations({ connection: body?.connection, sql: body?.query });
+        } catch {
+          /* tespit yazımı sorgu sonucunu etkilemez */
+        }
         return sendJson(res, 200, lastQuery);
       } catch (err) {
         lastQuery = {

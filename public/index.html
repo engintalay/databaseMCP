@@ -141,6 +141,21 @@
   .rel .tag.pred { background: #332f45; color: #c3b6ff; }
   .section-label { margin: 22px 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); }
   .section-label.pred { color: #8f86b8; }
+  .rel .src { font-size: 10px; color: var(--muted); border: 1px solid var(--border); border-radius: 4px; padding: 0 5px; }
+  .rel button.mini { font-size: 11px; padding: 2px 8px; border-radius: 6px; }
+  .rel-form {
+    display: flex; flex-direction: column; gap: 8px; max-width: 1000px;
+    padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel-2);
+  }
+  .rel-form .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .rel-form input, .rel-form select {
+    font: inherit; color: var(--text); background: var(--panel);
+    border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; outline: none;
+  }
+  .rel-form input { min-width: 150px; flex: 1; }
+  .rel-form select { min-width: 120px; }
+  .rel-form input:focus, .rel-form select:focus { border-color: var(--accent); }
+  .rel-form .hint { font-size: 12px; color: var(--muted); }
 
   .sql-wrap { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; flex: 1; min-height: 0; }
   .sql-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }

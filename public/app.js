@@ -630,15 +630,150 @@
     ));
   }
 
-  function relRow(r, pred) {
+  function relRow(r, pred, onPromote) {
     const row = el('div', 'rel' + (pred ? ' pred' : ''));
     row.appendChild(el('span', 'tag ' + (pred ? 'pred' : 'verified'), pred ? 'tahmin' : 'kesin'));
     row.appendChild(el('span', null, r.from));
     row.appendChild(el('span', 'arrow', '→'));
     row.appendChild(el('span', null, r.to));
     if (r.via) row.appendChild(el('span', 'via', `(${r.via})`));
+    if (r.source) row.appendChild(el('span', 'src', r.source));
+    if (onPromote) {
+      const b = el('button', 'mini', 'Kesinleştir');
+      b.title = 'Bu ilişkiyi doğrulanmış (kesin) olarak schema.yaml\'a yaz';
+      b.addEventListener('click', () => onPromote(r));
+      row.appendChild(b);
+    }
     if (r.note) row.appendChild(el('span', 'note', r.note));
     return row;
+  }
+
+  async function postJson(url, body) {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  async function reloadSchemaKeepSelection() {
+    const sel = state.selected;
+    try {
+      await postJson('/api/schema/refresh', {
+        connection: connSel.value,
+        database: state.database || dbSel.value || null,
+      });
+    } catch {
+      /* önbellek zaten tazelenmiş olabilir */
+    }
+    await loadSchema(false);
+    if (sel) await selectTable(sel);
+  }
+
+  async function promoteRelation(r) {
+    try {
+      await postJson('/api/relations', {
+        connection: connSel.value,
+        from: r.from,
+        via: r.via,
+        to: r.to,
+        confidence: 'high',
+        source: 'verified',
+        note: r.source === 'inferred' ? null : (r.note || null),
+      });
+      await reloadSchemaKeepSelection();
+    } catch (err) {
+      setStatus('İlişki güncellenemedi: ' + (err.message || err), 'err');
+    }
+  }
+
+  function relationForm(d) {
+    const wrap = el('div', 'rel-form');
+    const row1 = el('div', 'row');
+    const from = el('input');
+    from.value = d.table;
+    from.placeholder = 'Kaynak tablo';
+    from.setAttribute('aria-label', 'Kaynak tablo');
+    const via = el('input');
+    via.placeholder = 'Kolon (örn. VERGINO)';
+    via.setAttribute('aria-label', 'Birleştirme kolonu');
+    const to = el('input');
+    to.placeholder = 'Hedef tablo';
+    to.setAttribute('list', 'rel-to-list');
+    to.setAttribute('aria-label', 'Hedef tablo');
+    const list = el('datalist');
+    list.id = 'rel-to-list';
+    for (const t of (state.schema?.tables || [])) {
+      const o = document.createElement('option');
+      o.value = t.name;
+      list.appendChild(o);
+    }
+    row1.appendChild(from);
+    row1.appendChild(via);
+    row1.appendChild(to);
+    row1.appendChild(list);
+
+    const row2 = el('div', 'row');
+    const conf = el('select');
+    conf.setAttribute('aria-label', 'confidence');
+    for (const v of ['high', 'medium', 'low']) {
+      const o = document.createElement('option');
+      o.value = v;
+      o.textContent = `confidence: ${v}`;
+      conf.appendChild(o);
+    }
+    const src = el('select');
+    src.setAttribute('aria-label', 'source');
+    for (const v of ['verified', 'tentative', 'detected']) {
+      const o = document.createElement('option');
+      o.value = v;
+      o.textContent = `source: ${v}`;
+      src.appendChild(o);
+    }
+    const note = el('input');
+    note.placeholder = 'Not (isteğe bağlı)';
+    note.setAttribute('aria-label', 'Not');
+    const btn = el('button', 'primary', 'Kaydet');
+    const status = el('span', 'form-status');
+    row2.appendChild(conf);
+    row2.appendChild(src);
+    row2.appendChild(note);
+    row2.appendChild(btn);
+    row2.appendChild(status);
+
+    const hint = el('div', 'hint',
+      'Kesin sayılması için source=verified + confidence=high gerekir. ' +
+      'Diğerleri tahmin olarak gösterilir; hiçbir işlem onlara dayanmaz.');
+
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      status.className = 'form-status busy';
+      status.textContent = 'Kaydediliyor…';
+      try {
+        await postJson('/api/relations', {
+          connection: connSel.value,
+          from: from.value.trim(),
+          via: via.value.trim(),
+          to: to.value.trim(),
+          confidence: conf.value,
+          source: src.value,
+          note: note.value.trim() || null,
+        });
+        await reloadSchemaKeepSelection();
+      } catch (err) {
+        status.className = 'form-status err';
+        status.textContent = err.message || String(err);
+        btn.disabled = false;
+      }
+    });
+
+    wrap.appendChild(row1);
+    wrap.appendChild(row2);
+    wrap.appendChild(hint);
+    return wrap;
   }
 
   function renderRelations(d) {
@@ -665,9 +800,12 @@
       tabBody.appendChild(el('div', 'empty', 'Tahmin yok.'));
     } else {
       const list = el('div', 'rel-list');
-      for (const r of preds) list.appendChild(relRow(r, true));
+      for (const r of preds) list.appendChild(relRow(r, true, promoteRelation));
       tabBody.appendChild(list);
     }
+
+    tabBody.appendChild(el('div', 'section-label', 'İlişki ekle / güncelle (schema.yaml)'));
+    tabBody.appendChild(relationForm(d));
   }
 
   function renderSample(d) {

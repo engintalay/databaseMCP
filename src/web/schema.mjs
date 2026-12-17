@@ -41,7 +41,7 @@ const detailCache = new Map();
 const managerCache = new Map();
 
 /** schema.yaml yolu (global). */
-function schemaYamlPath() {
+export function schemaYamlPath() {
   return path.join(os.homedir(), '.config', 'databaseMCP', 'schema.yaml');
 }
 
@@ -52,7 +52,7 @@ let yamlCache = { mtimeMs: 0, data: null };
  * Dosya yoksa boş yapı döndürür.
  * @returns {{version?:number, common_primary_key?:string[], business_keys?:object, databases?:object}}
  */
-function loadSchemaYaml() {
+export function loadSchemaYaml() {
   const p = schemaYamlPath();
   let st;
   try {
@@ -72,11 +72,18 @@ function loadSchemaYaml() {
 }
 
 /**
+ * schema.yaml önbelleğini geçersiz kılar (dosya yazıldıktan sonra).
+ */
+export function invalidateSchemaYaml() {
+  yamlCache = { mtimeMs: 0, data: null };
+}
+
+/**
  * Bağlantı için schema.yaml'daki tanımı döndürür.
  * @param {string} connectionName
  * @param {object} conn config bağlantısı
  */
-function yamlForConnection(connectionName, conn) {
+export function yamlForConnection(connectionName, conn) {
   const doc = loadSchemaYaml();
   const dbs = doc.databases || {};
   for (const [env, db] of Object.entries(dbs)) {
@@ -556,7 +563,13 @@ export async function getSchema(connectionName, database) {
   }
 
   const relations = yamlRelations(db);
-  const predictions = inferredRelations(tables, columnsByTable);
+  // YAML'da tanımlı bir ilişki (kesin ya da tahmin) canlı çıkarımla tekrarlanmasın.
+  const knownKeys = new Set(
+    relations.map((r) => `${r.from}|${r.via || ''}|${r.to}`.toUpperCase()),
+  );
+  const predictions = inferredRelations(tables, columnsByTable).filter(
+    (p) => !knownKeys.has(`${p.from}|${p.via || ''}|${p.to}`.toUpperCase()),
+  );
 
   // schema.yaml belirli bir VT için yazılmıştır; seçili VT'de olmayan
   // tabloların ilişkileri gösterilmez (yanlış VT izlenimi vermemek için).

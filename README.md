@@ -79,7 +79,17 @@ npm run web:stop
 
 Arayüz özellikleri:
 
-- Bağlantı seçimi ve SQL çalıştırma (Ctrl+Enter)
+- Bağlantı ve veritabanı (VT) seçimi; sorgular seçili VT üzerinde çalışır
+- Şema gezgini: tablolar, kolonlar, indeksler (kapsadığı kolonlarla), örnek veri
+- **İlişkiler** sekmesi: `schema.yaml`'dan gelen kesin ilişkiler + tahminler
+  (tahminler soluk gösterilir, hiçbir işlem onlara dayanmaz)
+- **İlişki ekle / güncelle**: formdan `schema.yaml`'a yazar; `source: verified` +
+  `confidence: high` olanlar kesin sayılır. Tahmin satırındaki **Kesinleştir**
+  düğmesi ilişkiyi doğrulanmış olarak kaydeder.
+- Çalıştırılan SQL'lerdeki `JOIN ... ON a.kolon = b.kolon` eşleşmeleri otomatik
+  olarak `source: detected` (tahmin) olarak `schema.yaml`'a eklenir; mevcut
+  doğrulanmış kayıtlar ezilmez.
+- **Erişimler** ekranı: bağlantı ekleme/güncelleme/silme ve test (şifre şifreli saklanır)
 - **Debug** düğmesi: son sorgunun **ham servis (sürücü) sonucunu** JSON olarak gösterir
 - **Hakkında** ekranı: sürüm, lisans, Node.js sürümü ve GitHub bağlantısı
 
