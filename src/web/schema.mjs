@@ -294,26 +294,45 @@ async function sybaseTableDetail(conn, table, database) {
     };
   });
 
+  const columnDefs = cols.rows.map((c) => {
+    const colid = Number(c.colid);
+    const status = statusByCol.get(colid) || 0;
+    return {
+      name: String(c.column_name).trim(),
+      type: formatType(c.type_name, c.length, c.precision, c.scale),
+      nullable: String(c.is_nullable).toUpperCase() === 'YES',
+      identity: (status & 128) !== 0,
+      position: Number(c.ordinal_position) || colid,
+    };
+  });
+
   let sample = { rows: [], columns: [] };
   let sampleError = null;
   try {
-    sample = await db.query(conn.id, `SELECT TOP ${SAMPLE_LIMIT} * FROM [${table}]`, 0);
+    const r = await db.query(conn.id, `SELECT TOP ${SAMPLE_LIMIT} * FROM [${table}]`, 0);
+    // Sürücü null değerli anahtarları atlar ve kolon sırasını korumaz.
+    // Bu yüzden örnek tabloyu tablo tanımındaki kolon sırasına göre kurup
+    // eksik anahtarları null ile doldururuz; aksi halde tüm örnek satırlarda
+    // null olan kolonlar tabloda hiç görünmez ve sıra karışık olur.
+    const names = columnDefs.length ? columnDefs.map((c) => c.name) : r.columns;
+    const rows = r.rows.map((row) => {
+      const byUpper = new Map(
+        Object.entries(row).map(([k, v]) => [k.toUpperCase(), v]),
+      );
+      const out = {};
+      for (const n of names) {
+        const v = byUpper.get(n.toUpperCase());
+        out[n] = v === undefined ? null : v;
+      }
+      return out;
+    });
+    sample = { rows, columns: names };
   } catch (e) {
     sampleError = e.message;
   }
 
   return {
-    columns: cols.rows.map((c) => {
-      const colid = Number(c.colid);
-      const status = statusByCol.get(colid) || 0;
-      return {
-        name: String(c.column_name).trim(),
-        type: formatType(c.type_name, c.length, c.precision, c.scale),
-        nullable: String(c.is_nullable).toUpperCase() === 'YES',
-        identity: (status & 128) !== 0,
-        position: Number(c.ordinal_position) || colid,
-      };
-    }),
+    columns: columnDefs,
     indexes,
     sample: { columns: sample.columns, rows: sample.rows, error: sampleError },
   };

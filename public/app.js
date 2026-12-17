@@ -816,8 +816,12 @@
       tabBody.appendChild(el('div', 'error-box', d.sample.error));
       return;
     }
+    const rows = d.sample?.rows || [];
+    tabBody.appendChild(
+      el('div', 'section-label', `İlk ${rows.length} satır · sıralama yok (örnek)`),
+    );
     const cols = (d.sample?.columns || []).map((c) => ({ key: c, label: c }));
-    tabBody.appendChild(dataTable(cols, d.sample?.rows || [], { emptyText: 'Tabloda kayıt yok.' }));
+    tabBody.appendChild(dataTable(cols, rows, { emptyText: 'Tabloda kayıt yok.' }));
   }
 
   /* ---------------- grafik ---------------- */
