@@ -52,8 +52,13 @@ export function generateSql({
   limit = 100,
   maxJoins = 12,
   joinType = 'left',
+  columnsByTable = {},
 } = {}) {
   const joinKw = String(joinType).toLowerCase() === 'inner' ? 'INNER JOIN' : 'LEFT OUTER JOIN';
+  const knownCols = (name) => new Set(
+    (columnsByTable[name] || columnsByTable[String(name).toUpperCase()] || [])
+      .map((c) => String(c?.name || c).toUpperCase()),
+  );
   const center = String(table || '').trim();
   if (!center) throw new Error('Merkez tablo (table) gerekli.');
 
@@ -63,15 +68,27 @@ export function generateSql({
   const hasTop = Number.isFinite(topN) && topN > 0;
 
   // Kenarlar: aynı tablo çifti + kolon çiftleri tekilleştirilir; kesin kayıt öncelikli.
+  // Kolon doğrulaması: tabloda olmayan kolon çiftleri atılır (ilişki kalmazsa kenar hiç eklenmez).
+  const droppedPairs = [];
   const edgesByKey = new Map();
   const addEdge = (r, verified) => {
     if (!r?.from || !r?.to) return;
     if (r.targetMissing) return;
     if (String(r.from).toUpperCase() === String(r.to).toUpperCase()) return;
-    const pairs = relPairs(r);
+    let pairs = relPairs(r);
     if (!pairs.length) return;
     const from = String(r.from);
     const to = String(r.to);
+    const fc = knownCols(from);
+    const tc = knownCols(to);
+    if (fc.size && tc.size) {
+      const ok = pairs.filter((p) => fc.has(String(p.from).toUpperCase()) && tc.has(String(p.to).toUpperCase()));
+      for (const p of pairs) {
+        if (!ok.includes(p)) droppedPairs.push(`${from}.${p.from} -> ${to}.${p.to}`);
+      }
+      pairs = ok;
+      if (!pairs.length) return;
+    }
     const key = `${from.toUpperCase()}|${pairs.map((p) => `${p.from}>${p.to}`.toUpperCase()).join('&')}|${to.toUpperCase()}`;
     if (!edgesByKey.has(key) || verified) {
       edgesByKey.set(key, { from, to, pairs, verified, hint: r.note || null });
@@ -165,6 +182,7 @@ export function generateSql({
     sql: lines.join('\n'),
     joins: joins.length,
     predicted: predictionCount,
+    droppedPairs: [...new Set(droppedPairs)],
     tables: [center, ...[...visited].filter((k) => k !== centerKey)],
   };
 }
@@ -440,6 +458,7 @@ export function buildCustomSql({
   };
 
   // Grafik kenarları (yön bağımsız gezilebilir).
+  const droppedPairs = [];
   const adjacency = new Map();
   const addAdj = (from, to, pairs, predicted) => {
     if (!from || !to || !pairs.length) return;
@@ -454,8 +473,22 @@ export function buildCustomSql({
       if (!forced && r.targetMissing) continue;
       const pairs = relPairs(r);
       if (!pairs.length) continue;
-      addAdj(r.from, r.to, pairs, predicted);
-      addAdj(r.to, r.from, pairs.map((p) => ({ from: p.to, to: p.from })), predicted);
+      // Kolon doğrulaması: iki ucu da bilinen tablolarda, tabloda olmayan
+      // kolonları içeren çiftler atılır; çift kalmazsa ilişki hiç eklenmez.
+      const fc = colSet(r.from);
+      const tc = colSet(r.to);
+      let usePairs = pairs;
+      if (fc.size && tc.size) {
+        usePairs = pairs.filter((p) => fc.has(String(p.from).toUpperCase()) && tc.has(String(p.to).toUpperCase()));
+        for (const p of pairs) {
+          if (!usePairs.includes(p)) {
+            droppedPairs.push(`${r.from}.${p.from} -> ${r.to}.${p.to}`);
+          }
+        }
+        if (!usePairs.length) continue;
+      }
+      addAdj(r.from, r.to, usePairs, predicted);
+      addAdj(r.to, r.from, usePairs.map((p) => ({ from: p.to, to: p.from })), predicted);
     }
   };
   feed(relations, false);
@@ -542,6 +575,19 @@ export function buildCustomSql({
   }
 
   const warnings = [];
+  // Uyarıları yalnızca seçili/bağlı tabloları içeren atlamalarla sınırla (gürültüyü azalt).
+  const relevantUpper = new Set([
+    ...selected.map((t) => t.toUpperCase()),
+    ...aliasByTable.keys(),
+  ]);
+  for (const d of [...new Set(droppedPairs)]) {
+    const [left, right] = d.split(' -> ');
+    const ft = String(left || '').split('.')[0];
+    const tt = String(right || '').split('.')[0];
+    if (relevantUpper.has(ft.toUpperCase()) || relevantUpper.has(tt.toUpperCase())) {
+      warnings.push(`Tabloda olmayan kolon atlandı: ${d}`);
+    }
+  }
   for (const m of missing) {
     warnings.push(`Bağlantı kurulamadı: ${m} — grafikte yol bulunamadı, elle ilişki tanımlayın.`);
   }
@@ -621,6 +667,7 @@ export function buildCustomSql({
     intermediates,
     missing,
     warnings,
+    droppedPairs: [...new Set(droppedPairs)],
     aliasByTable: Object.fromEntries(
       [...aliasByTable.entries()].map(([k, v]) => [v.name, v.alias]),
     ),

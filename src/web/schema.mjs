@@ -530,23 +530,42 @@ function yamlRelations(db) {
  */
 function inferredRelations(tables, columnsByTable) {
   const names = new Set(tables.map((t) => t.name.toUpperCase()));
+  // Hedef tablonun bilinen kolonları (büyük harf -> gerçek ad).
+  const colsByTableUpper = new Map();
+  for (const [t, cols] of columnsByTable) {
+    colsByTableUpper.set(
+      String(t).toUpperCase(),
+      new Map((cols || []).map((c) => [String(c.name).toUpperCase(), c.name])),
+    );
+  }
   const out = [];
   const seen = new Set();
   for (const [table, cols] of columnsByTable) {
     for (const col of cols) {
       const upper = col.name.toUpperCase();
+      // ARSIVOID/ORGOID ortak anahtar kolonlarıdır; FK tahmini üretilmez (örn. ARSIVOID -> ARSIV sahte eşleşmesi).
+      if (upper === 'ARSIVOID' || upper === 'ORGOID') continue;
       // X_ID, X_OID veya XOID -> X tablosu var mı?
       const m = /^(.+?)(?:_)?(?:OID|ID)$/.exec(upper);
       if (!m) continue;
       const candidate = m[1].replace(/_$/, '');
       if (!candidate || !names.has(candidate) || candidate === table.toUpperCase()) continue;
-      const key = `${table}|${upper}|${candidate}`;
+
+      // Hedef kolon doğrulaması: hedef tabloda aynı adlı kolon, OID veya ARSIVOID olmalı.
+      // Hiçbiri yoksa (veya hedef kolonları bilinmiyorsa) tahmin ÜRETİLMEZ.
+      const targetCols = colsByTableUpper.get(candidate);
+      if (!targetCols || !targetCols.size) continue;
+      const toVia = targetCols.get(upper) || targetCols.get('OID') || targetCols.get('ARSIVOID') || null;
+      if (!toVia) continue;
+
+      const key = `${table}|${upper}|${candidate}|${String(toVia).toUpperCase()}`;
       if (seen.has(key)) continue;
       seen.add(key);
       out.push({
         from: table,
         via: col.name,
         to: candidate,
+        toVia,
         confidence: 'low',
         source: 'inferred',
         note: 'Sütun adından çıkarıldı (doğrulanmadı).',

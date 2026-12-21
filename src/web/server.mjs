@@ -109,6 +109,74 @@ function listConnections() {
 }
 
 /**
+ * Verilen tabloların kolon/tip/indeks bilgisini toplar. SQL üretiminde
+ * ilişki kolonlarının gerçekten var olduğunu doğrulamak için kullanılır.
+ */
+async function fetchTableMeta(connection, database, tableNames, cap = 40) {
+  const columnsByTable = {};
+  const typesByTable = {};
+  const indexesByTable = {};
+  const names = [...new Set((tableNames || []).map((t) => String(t)))].slice(0, cap);
+  for (const t of names) {
+    try {
+      const detail = await getTableDetail(connection, t, database);
+      const key = detail.table || t;
+      columnsByTable[key] = (detail.columns || []).map((c) => c.name);
+      typesByTable[key] = Object.fromEntries(
+        (detail.columns || []).map((c) => [String(c.name).toUpperCase(), c.type || '']),
+      );
+      indexesByTable[key] = (detail.indexes || []).map((i) => ({
+        name: i.name,
+        columns: i.columns || [],
+      }));
+    } catch {
+      columnsByTable[t] = [];
+      typesByTable[t] = {};
+      indexesByTable[t] = [];
+    }
+  }
+  return { columnsByTable, typesByTable, indexesByTable };
+}
+
+/**
+ * İlişki grafiğinde başlangıç tablolarından <depth> adım içindeki tabloları döndürür
+ * (kolon doğrulaması için meta çekilecek küme).
+ */
+function neighborsWithin(startTables, edgeLists, depth = 2, cap = 40) {
+  const nameByUpper = new Map();
+  const adj = new Map();
+  const reg = (n) => {
+    const k = String(n).toUpperCase();
+    if (!nameByUpper.has(k)) nameByUpper.set(k, String(n));
+    return k;
+  };
+  const add = (a, b) => {
+    const ka = reg(a);
+    const kb = reg(b);
+    if (!adj.has(ka)) adj.set(ka, []);
+    adj.get(ka).push(kb);
+  };
+  for (const list of edgeLists) {
+    for (const r of list || []) {
+      if (r?.from && r?.to) { add(r.from, r.to); add(r.to, r.from); }
+    }
+  }
+  const seen = new Set((startTables || []).map((t) => reg(t)));
+  let frontier = [...seen];
+  for (let d = 0; d < depth && seen.size < cap; d += 1) {
+    const next = [];
+    for (const f of frontier) {
+      for (const nb of adj.get(f) || []) {
+        if (!seen.has(nb)) { seen.add(nb); next.push(nb); }
+        if (seen.size >= cap) break;
+      }
+    }
+    frontier = next;
+  }
+  return [...seen].map((k) => nameByUpper.get(k) || k);
+}
+
+/**
  * Sorguyu çalıştırır ve ham sürücü çıktısını da döndürür.
  * SELECT/WITH -> query (satırlar), diğerleri -> execute (yazma/DDL).
  */
@@ -355,6 +423,11 @@ const server = http.createServer(async (req, res) => {
         const predictions = (schema.predictions || []).filter(
           (r) => inDb(r.from) && inDb(r.to),
         );
+        // Kolon doğrulaması: derinlik içindeki tabloların canlı kolonları.
+        const relevant = neighborsWithin(
+          [canonical], [relations, predictions], Number(body?.depth) || 2, 40,
+        );
+        const meta = await fetchTableMeta(connection, body?.database || null, relevant, 40);
         const result = generateSql({
           table: canonical,
           relations,
@@ -364,6 +437,7 @@ const server = http.createServer(async (req, res) => {
           limit: body?.limit,
           maxJoins: body?.maxJoins,
           joinType: body?.joinType,
+          columnsByTable: meta.columnsByTable,
         });
         return sendJson(res, 200, { ok: true, ...result, table: canonical });
       } catch (err) {
@@ -399,28 +473,6 @@ const server = http.createServer(async (req, res) => {
           (r) => inDb(r.from) && inDb(r.to),
         );
 
-        // Seçilen tabloların kolon + indeks bilgisi (kriter doğrulama, ORGOID, indeks ipucu).
-        const columnsByTable = {};
-        const indexesByTable = {};
-        const typesByTable = {};
-        for (const t of tables) {
-          try {
-            const detail = await getTableDetail(connection, t, database);
-            columnsByTable[t] = (detail.columns || []).map((c) => c.name);
-            typesByTable[t] = Object.fromEntries(
-              (detail.columns || []).map((c) => [String(c.name).toUpperCase(), c.type || '']),
-            );
-            indexesByTable[t] = (detail.indexes || []).map((i) => ({
-              name: i.name,
-              columns: i.columns || [],
-            }));
-          } catch {
-            columnsByTable[t] = [];
-            indexesByTable[t] = [];
-            typesByTable[t] = {};
-          }
-        }
-
         const manualRelations = (Array.isArray(body?.manualRelations) ? body.manualRelations : [])
           .map((r) => {
             const from = String(r?.from || '').trim();
@@ -437,6 +489,15 @@ const server = http.createServer(async (req, res) => {
             return pairs.length ? { from, to, pairs } : null;
           })
           .filter(Boolean);
+
+        // Kolon doğrulaması için seçilenler + grafikte 2 adım içindeki tabloların
+        // canlı kolon/tip/indeks bilgisi (tahmin ilişkilerindeki sahte kolonlar elenir).
+        const relevant = neighborsWithin(
+          tables, [relations, predictions, manualRelations], 2, 40,
+        );
+        const { columnsByTable, indexesByTable, typesByTable } = await fetchTableMeta(
+          connection, database, relevant, 40,
+        );
 
         const result = buildCustomSql({
           tables,
