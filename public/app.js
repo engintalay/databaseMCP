@@ -1045,6 +1045,127 @@
     return wrap;
   }
 
+  /* -------- tespit edilen ilişki taslağı (düzenle + tek tek ekle) -------- */
+
+  function relationPairsOf(r) {
+    return (r.pairs && r.pairs.length)
+      ? r.pairs
+      : [{ from: r.via || '', to: r.toVia || r.via || '' }];
+  }
+
+  /** İlişki schema.relations içinde zaten var mı? */
+  function relationIsKnown(r) {
+    return (state.schema?.relations || []).some((x) => {
+      const xp = x.pairs || (x.via ? [{ from: x.via, to: x.toVia || x.via }] : []);
+      if (x.from.toUpperCase() !== String(r.from || '').toUpperCase()) return false;
+      if (x.to.toUpperCase() !== String(r.to || '').toUpperCase()) return false;
+      const a = xp.map((p) => `${p.from}>${p.to}`.toUpperCase()).join('&');
+      const b = relationPairsOf(r).map((p) => `${p.from}>${p.to}`.toUpperCase()).join('&');
+      return a === b;
+    });
+  }
+
+  /**
+   * Tespit edilen ilişki için düzenlenebilir taslak kartı.
+   * "Ekle" yalnızca bu ilişkiyi kaydeder; "Atla" taslağı kapatır.
+   * opts: { confidence, source (değer ya da () => değer), note, onAdded, onSkipped }
+   */
+  function relationDraftCard(r, opts = {}) {
+    const card = el('div', 'rel draft');
+    const inputs = [];
+    const mkInput = (value, title) => {
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'draft-in';
+      input.value = value || '';
+      if (title) input.title = title;
+      inputs.push(input);
+      return input;
+    };
+
+    const fromIn = mkInput(r.from, 'Kaynak tablo');
+    const toIn = mkInput(r.to, 'Hedef tablo');
+    card.appendChild(fromIn);
+    card.appendChild(el('span', 'arrow', '→'));
+    card.appendChild(toIn);
+
+    const pairsWrap = el('div', 'draft-pairs');
+    const pairInputs = [];
+    for (const p of relationPairsOf(r)) {
+      const row = el('div', 'draft-pair');
+      const pf = mkInput(p.from, 'Kaynak kolon');
+      const pt = mkInput(p.to || p.from, 'Hedef kolon');
+      row.appendChild(pf);
+      row.appendChild(el('span', 'arrow', '='));
+      row.appendChild(pt);
+      pairsWrap.appendChild(row);
+      pairInputs.push([pf, pt]);
+    }
+    card.appendChild(pairsWrap);
+
+    const addBtn = el('button', 'mini primary', 'Ekle');
+    const skipBtn = el('button', 'mini', 'Atla');
+    const status = el('span', 'form-status');
+    card.appendChild(addBtn);
+    card.appendChild(skipBtn);
+    card.appendChild(status);
+
+    const setStatusText = (txt, kind) => {
+      status.className = 'form-status' + (kind ? ' ' + kind : '');
+      status.textContent = txt || '';
+    };
+    const lockCard = (tag) => {
+      for (const input of inputs) input.disabled = true;
+      addBtn.style.display = 'none';
+      skipBtn.style.display = 'none';
+      if (tag) card.appendChild(el('span', 'tag verified', tag));
+    };
+
+    addBtn.addEventListener('click', async () => {
+      const from = fromIn.value.trim();
+      const to = toIn.value.trim();
+      const pairs = pairInputs
+        .map(([a, b]) => ({ from: a.value.trim(), to: b.value.trim() || a.value.trim() }))
+        .filter((p) => p.from);
+      if (!from || !to || !pairs.length) {
+        setStatusText('Tablo/kolon alanları boş olamaz.', 'err');
+        return;
+      }
+      addBtn.disabled = true;
+      skipBtn.disabled = true;
+      setStatusText('Ekleniyor…', 'busy');
+      try {
+        const resolve = (v, dflt) => (typeof v === 'function' ? v() : (v || dflt));
+        await postJson('/api/relations', {
+          connection: connSel.value,
+          from,
+          to,
+          pairs,
+          confidence: resolve(opts.confidence, 'medium'),
+          source: resolve(opts.source, 'detected'),
+          note: opts.note || 'SQL JOIN ifadesinden tespit edildi (doğrulanmadı).',
+        });
+        card.classList.add('done');
+        lockCard('eklendi');
+        setStatusText('', '');
+        if (opts.onAdded) opts.onAdded({ from, to, pairs });
+      } catch (err) {
+        addBtn.disabled = false;
+        skipBtn.disabled = false;
+        setStatusText(err.message || String(err), 'err');
+      }
+    });
+
+    skipBtn.addEventListener('click', () => {
+      card.classList.add('skipped');
+      lockCard('atlandı');
+      setStatusText('', '');
+      if (opts.onSkipped) opts.onSkipped();
+    });
+
+    return card;
+  }
+
   function renderScanPage() {
     const wrap = el('div', 'scan-page');
 
@@ -1053,7 +1174,8 @@
       'SQL çalıştırılmaz; yalnızca FROM bölümündeki tablolar ve ' +
       '"alias.kolon = alias.kolon" eşitlikleri (JOIN ... ON veya WHERE) ayrıştırılır. ' +
       'Aynı iki tablo arasındaki çoklu eşitlikler tek ilişkide (pairs) toplanır. ' +
-      'Kaydedilenler schema.yaml\'a yazılır; doğrulanmış kayıtlar ezilmez.'));
+      'Toplu kayıt yapılmaz; her ilişki düzenlenebilir taslak olarak sunulur ve ' +
+      '"Ekle" ile tek tek schema.yaml\'a yazılır; doğrulanmış kayıtlar ezilmez.'));
 
     const ta = document.createElement('textarea');
     ta.className = 'scan-sql';
@@ -1075,85 +1197,56 @@
       const o = document.createElement('option');
       o.value = v; o.textContent = `source: ${v}`; src.appendChild(o);
     }
-    const previewBtn = el('button', null, 'Tara (önizle)');
-    const saveBtn = el('button', 'primary', 'Tara ve Kaydet');
+    const previewBtn = el('button', 'primary', 'Tara');
     const status = el('span', 'form-status');
     row.appendChild(conf);
     row.appendChild(src);
     row.appendChild(previewBtn);
-    row.appendChild(saveBtn);
     row.appendChild(status);
 
     const results = el('div', 'scan-results');
-    let lastFound = [];
-    let lastSaved = 0;
 
     const pairLabel = (r) => (r.pairs || [])
       .map((p) => (p.to && p.to.toUpperCase() !== String(p.from).toUpperCase()
         ? `${p.from} → ${p.to}` : p.from))
       .join(', ');
 
-    function isKnown(r) {
-      return (state.schema?.relations || []).some((x) => {
-        const xp = x.pairs || (x.via ? [{ from: x.via, to: x.toVia || x.via }] : []);
-        if (x.from.toUpperCase() !== String(r.from).toUpperCase()) return false;
-        if (x.to.toUpperCase() !== String(r.to).toUpperCase()) return false;
-        const a = xp.map((p) => `${p.from}>${p.to}`.toUpperCase()).join('&');
-        const b = (r.pairs || []).map((p) => `${p.from}>${p.to}`.toUpperCase()).join('&');
-        return a === b;
-      });
-    }
+    /* "mevcut" kontrolü: relationIsKnown (paylaşılan yardımcı) */
 
-    async function saveOne(r) {
-      try {
-        await postJson('/api/relations', {
-          connection: connSel.value,
-          from: r.from,
-          to: r.to,
-          pairs: r.pairs,
-          confidence: conf.value,
-          source: src.value,
-          note: 'SQL sorgusundan tarandı.',
-        });
-        status.className = 'form-status ok';
-        status.textContent = `${r.from} → ${r.to} kaydedildi.`;
-        await reloadSchemaKeepSelection();
-        showResults(lastFound, lastSaved);
-      } catch (err) {
-        status.className = 'form-status err';
-        status.textContent = err.message || String(err);
-      }
-    }
+    /* Tek tek ekleme: relationDraftCard içindeki "Ekle" düğmesi yapar. */
 
-    function showResults(found, savedCount) {
+    function showResults(found) {
       results.innerHTML = '';
-      lastFound = found || [];
-      lastSaved = savedCount || 0;
       if (!found.length) {
         results.appendChild(el('div', 'empty', state.scanResult
           ? 'Sorguda ilişki bulunamadı.' : 'Sonuç yok.'));
         return;
       }
-      results.appendChild(el('div', 'section-label', `Bulunan ilişkiler — ${found.length}${savedCount ? ` (${savedCount} yeni kayıt)` : ''}`));
+      results.appendChild(el('div', 'section-label',
+        `Bulunan ilişkiler — ${found.length} (her biri düzenlenip tek tek eklenir)`));
       const list = el('div', 'rel-list');
       for (const r of found) {
-        const item = el('div', 'rel');
-        item.appendChild(el('span', null, r.from));
-        item.appendChild(el('span', 'arrow', '→'));
-        item.appendChild(el('span', null, r.to));
-        item.appendChild(el('span', 'via', `(${pairLabel(r)})`));
-        if (isKnown(r)) item.appendChild(el('span', 'tag verified', 'mevcut'));
-        if (!isKnown(r)) {
-          const b = el('button', 'mini', 'Kaydet');
-          b.addEventListener('click', () => saveOne(r));
-          item.appendChild(b);
+        if (relationIsKnown(r)) {
+          const item = el('div', 'rel');
+          item.appendChild(el('span', null, r.from));
+          item.appendChild(el('span', 'arrow', '→'));
+          item.appendChild(el('span', null, r.to));
+          item.appendChild(el('span', 'via', `(${pairLabel(r)})`));
+          item.appendChild(el('span', 'tag verified', 'mevcut'));
+          list.appendChild(item);
+        } else {
+          list.appendChild(relationDraftCard(r, {
+            confidence: () => conf.value,
+            source: () => src.value,
+            note: 'SQL sorgusundan tarandı.',
+            onAdded: () => reloadSchemaKeepSelection(),
+          }));
         }
-        list.appendChild(item);
       }
       results.appendChild(list);
     }
 
-    async function run(save) {
+    async function run() {
       const q = ta.value.trim();
       if (!q) {
         status.className = 'form-status err';
@@ -1161,37 +1254,29 @@
         return;
       }
       previewBtn.disabled = true;
-      saveBtn.disabled = true;
       status.className = 'form-status busy';
       status.textContent = 'Taranıyor…';
       try {
         const r = await postJson('/api/relations/scan', {
           connection: connSel.value,
           query: q,
-          confidence: conf.value,
-          source: src.value,
-          save,
         });
         state.scanResult = r;
         const found = r.found || [];
-        const n = (r.saved || []).length;
         status.className = 'form-status ok';
         status.textContent = found.length
-          ? `${found.length} ilişki bulundu${save ? `, ${n} yeni kayıt yazıldı` : ''}.`
+          ? `${found.length} ilişki bulundu; aşağıdan her birini düzenleyip tek tek ekleyin.`
           : (r.message || 'İlişki bulunamadı.');
-        showResults(found, n);
-        if (save && n) await reloadSchemaKeepSelection();
+        showResults(found);
       } catch (err) {
         status.className = 'form-status err';
         status.textContent = err.message || String(err);
       } finally {
         previewBtn.disabled = false;
-        saveBtn.disabled = false;
       }
     }
 
-    previewBtn.addEventListener('click', () => run(false));
-    saveBtn.addEventListener('click', () => run(true));
+    previewBtn.addEventListener('click', () => run());
 
     wrap.appendChild(ta);
     wrap.appendChild(row);
@@ -1199,7 +1284,7 @@
     tabBody.appendChild(wrap);
 
     if (state.scanResult) {
-      showResults(state.scanResult.found || [], (state.scanResult.saved || []).length);
+      showResults(state.scanResult.found || []);
     }
   }
 
@@ -2085,6 +2170,7 @@
     wrap.appendChild(ta);
 
     const planBox = el('div', 'plan-panel');
+    const detectedBox = el('div', 'plan-panel');
     planBtn.addEventListener('click', () => runPlanTest(ta.value, planBtn, planBox));
 
     const results = el('div', 'results');
@@ -2096,11 +2182,26 @@
     const tw = el('div', 'table-wrap');
     results.appendChild(tw);
     wrap.appendChild(planBox);
+    wrap.appendChild(detectedBox);
     wrap.appendChild(results);
 
     const paint = () => {
       tw.innerHTML = '';
+      detectedBox.innerHTML = '';
       const r = state.sqlResult;
+      // Tespit edilen ilişkiler toplu kaydedilmez; her biri düzenlenip tek tek eklenir.
+      const detected = ((r && r.detectedRelations) || []).filter((x) => !relationIsKnown(x));
+      if (detected.length) {
+        detectedBox.appendChild(el('div', 'section-label',
+          `Tespit edilen ilişkiler — ${detected.length} (düzenleyip tek tek ekleyin)`));
+        const list = el('div', 'rel-list');
+        for (const rel of detected) {
+          list.appendChild(relationDraftCard(rel, {
+            onAdded: () => reloadSchemaKeepSelection(),
+          }));
+        }
+        detectedBox.appendChild(list);
+      }
       if (!r) { tw.appendChild(el('div', 'empty', 'Sonuçlar burada görünecek.')); return; }
       if (r.error) { tw.appendChild(el('div', 'error-box', r.error)); return; }
       const cols = (r.columns && r.columns.length ? r.columns : Object.keys(r.rows[0] || {})).map((c) => ({ key: c, label: c }));
@@ -2132,6 +2233,7 @@
           state.sqlResult = {
             rows: data.rows,
             columns: data.columns,
+            detectedRelations: data.detectedRelations || [],
             meta: `${data.rowCount} satır · ${data.durationMs} ms · ${data.connection} · VT: ${data.database || '—'} (${data.type})`,
           };
           metaEl.textContent = state.sqlResult.meta;

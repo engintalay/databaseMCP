@@ -4,9 +4,11 @@
  * İlişkilerin tek kaynağı ~/.config/databaseMCP/schema.yaml'dır. Bu modül:
  *   1. Arayüzden gelen ilişkileri YAML'a YORUM SATIRLARINI KORUYARAK yazar
  *      (dosya baştan dump edilmez; yalnızca ilgili blok metin olarak düzenlenir).
- *   2. Çalıştırılan SQL'lerdeki JOIN ... ON eşleşmelerini tespit edip
- *      `source: detected` olarak kaydeder. Bunlar "kesin" sayılmaz; arayüzde
- *      tahmin olarak görünür ve hiçbir işlem onlara dayanmaz.
+ *   2. SQL'lerdeki JOIN ... ON eşleşmelerini tespit eder. Web arayüzünde
+ *      bunlar toplu KAYDEDİLMEZ; kullanıcı her birini düzenleyip tek tek
+ *      ekler. MCP (stdio) yolu `source: detected` olarak doğrudan kaydeder.
+ *      Bunlar "kesin" sayılmaz; arayüzde tahmin olarak görünür ve hiçbir
+ *      işlem onlara dayanmaz.
  *
  * Kural: `source: verified` + `confidence: high` -> kesin. Diğerleri tahmin.
  */
@@ -554,11 +556,14 @@ function parseFromTables(sql) {
   clause = clause.replace(/\bon\b[^,()]*/gi, '');
 
   for (const part of clause.split(',')) {
-    const r = /^\s*([A-Za-z_][\w$#]*(?:\.[A-Za-z_][\w$#]*)?)(?:\s+(?:as\s+)?([A-Za-z_][\w$#]*))?/i.exec(part);
+    // Nitelikli ad: `TABLO`, `Sahip.TABLO`, `VT.Sahip.TABLO` ve Sybase biçimi
+    // `VT..TABLO` (boş sahip) desteklenir; köşeli parantezli adlar da olur.
+    const r = /^\s*((?:\[[^\]]+\]|[A-Za-z_][\w$#]*)(?:\.(?:\[[^\]]+\]|[A-Za-z_][\w$#]*)?)*)(?:\s+(?:as\s+)?(\[[^\]]+\]|[A-Za-z_][\w$#]*))?/i.exec(part);
     if (!r) continue;
-    const full = r[1];
-    const table = full.includes('.') ? full.split('.').pop() : full;
-    let alias = r[2];
+    const cleanSeg = (s) => String(s).replace(/^\[|\]$/g, '');
+    const segments = r[1].split('.').filter((s) => s.length > 0);
+    const table = cleanSeg(segments[segments.length - 1] || r[1]);
+    let alias = r[2] ? cleanSeg(r[2]) : null;
     if (alias && SQL_KEYWORDS.has(alias.toLowerCase())) alias = null;
     aliases.set((alias || table).toUpperCase(), table);
     aliases.set(table.toUpperCase(), table);
@@ -607,13 +612,14 @@ export function parseJoinRelations(sql) {
 }
 
 /**
- * Çalıştırılan SQL'de tespit edilen ilişkileri schema.yaml'a ekler.
- * Var olan kayıtlar (özellikle doğrulanmışlar) korunur; yalnızca yeni
- * eşleşmeler `source: detected`, `confidence: medium` olarak yazılır.
+ * SQL'de tespit edilip schema.yaml'da henüz OLMAYAN ilişkileri döndürür.
+ * Web arayüzü bunları kaydetmez; kullanıcı her birini düzenleyip tek tek
+ * ekler (`/api/relations`). MCP (stdio) yolu `recordDetectedRelations` ile
+ * doğrudan kaydeder.
  * @param {{connection:string, sql:string}} input
- * @returns {Array<object>} eklenen ilişkiler
+ * @returns {Array<{from:string,to:string,pairs:Array<{from:string,to:string}>}>}
  */
-export function recordDetectedRelations({ connection, sql }) {
+export function findNewDetectedRelations({ connection, sql }) {
   if (!connection || !sql) return [];
   const found = parseJoinRelations(sql);
   if (!found.length) return [];
@@ -634,11 +640,22 @@ export function recordDetectedRelations({ connection, sql }) {
     }
   }
 
-  const fresh = found.filter(
+  return found.filter(
     (r) => !existing.has(
       `${r.from}|${r.to}|${pairsKey(relPairs(r))}`.toUpperCase(),
     ),
   );
+}
+
+/**
+ * Çalıştırılan SQL'de tespit edilen ilişkileri schema.yaml'a ekler (MCP yolu).
+ * Var olan kayıtlar (özellikle doğrulanmışlar) korunur; yalnızca yeni
+ * eşleşmeler `source: detected`, `confidence: medium` olarak yazılır.
+ * @param {{connection:string, sql:string}} input
+ * @returns {Array<object>} eklenen ilişkiler
+ */
+export function recordDetectedRelations({ connection, sql }) {
+  const fresh = findNewDetectedRelations({ connection, sql });
   if (!fresh.length) return [];
 
   return saveRelations(

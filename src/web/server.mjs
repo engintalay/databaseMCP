@@ -38,7 +38,7 @@ import {
 } from '../config.mjs';
 import { getSchema, getTableDetail, getTableRowCount, wantsRowCounts, clearSchemaCache, listDatabases } from './schema.mjs';
 import { generateSql, buildCustomSql, parseSqlAliases, analyzeSybasePlan, analyzePgPlan, suggestForError } from './sqlgen.mjs';
-import { addRelation, deleteRelation, updateRelation, recordDetectedRelations, parseJoinRelations, saveRelations } from './relations.mjs';
+import { addRelation, deleteRelation, updateRelation, findNewDetectedRelations, parseJoinRelations } from './relations.mjs';
 import { recordTrace, getTrace, clearTrace } from '../trace.mjs';
 
 const ROOT = path.join(import.meta.dirname, '..', '..');
@@ -541,21 +541,13 @@ const server = http.createServer(async (req, res) => {
         if (!connection) return sendJson(res, 400, { error: 'connection gerekli.' });
         if (!sql) return sendJson(res, 400, { error: 'Sorgu (query) gerekli.' });
 
+        // Toplu kayıt yok: bulunan ilişkiler yalnızca döndürülür; arayüz
+        // her birini düzenlenebilir taslak olarak gösterip tek tek ekletir.
         const found = parseJoinRelations(sql);
         if (!found.length) {
           return sendJson(res, 200, { ok: true, found: [], saved: [], message: 'Sorguda JOIN ilişkisi bulunamadı.' });
         }
-        const save = body?.save !== false;
-        let saved = [];
-        if (save) {
-          saved = saveRelations(connection, found.map((r) => ({
-            ...r,
-            confidence: String(body?.confidence || 'medium'),
-            source: String(body?.source || 'detected'),
-            note: body?.note ? String(body.note) : 'SQL sorgusundan tarandı.',
-          })));
-        }
-        return sendJson(res, 200, { ok: true, found, saved });
+        return sendJson(res, 200, { ok: true, found, saved: [] });
       } catch (err) {
         return sendJson(res, 400, { error: err?.message || String(err) });
       }
@@ -882,11 +874,15 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       try {
         lastQuery = await runQuery(body);
-        // JOIN ... ON eşleşmelerini schema.yaml'a "tespit edildi" olarak yaz.
+        // JOIN eşleşmelerini tespit et ama KAYDETME: arayüz her birini
+        // düzenlenebilir taslak olarak gösterip tek tek ekletir.
         try {
-          recordDetectedRelations({ connection: body?.connection, sql: body?.query });
+          lastQuery.detectedRelations = findNewDetectedRelations({
+            connection: body?.connection,
+            sql: body?.query,
+          });
         } catch {
-          /* tespit yazımı sorgu sonucunu etkilemez */
+          lastQuery.detectedRelations = [];
         }
         return sendJson(res, 200, lastQuery);
       } catch (err) {

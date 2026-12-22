@@ -192,12 +192,15 @@ export function generateSql({
 /** SQL'deki tablo takma adlarını çıkarır: {ALIAS: 'TABLO'}. */
 export function parseSqlAliases(sql) {
   const aliases = new Map();
-  const re = /\b(?:from|join)\s+([A-Za-z_][\w$#]*(?:\.[A-Za-z_][\w$#]*)?)(?:\s+(?:as\s+)?([A-Za-z_][\w$#]*))?/gi;
+  // Nitelikli ad: `TABLO`, `Sahip.TABLO`, `VT..TABLO` (Sybase) desteklenir.
+  const re = /\b(?:from|join)\s+((?:\[[^\]]+\]|[A-Za-z_][\w$#]*)(?:\.(?:\[[^\]]+\]|[A-Za-z_][\w$#]*)?)*)(?:\s+(?:as\s+)?(\[[^\]]+\]|[A-Za-z_][\w$#]*))?/gi;
   let m;
   const KW = new Set(['on', 'where', 'left', 'right', 'inner', 'join', 'group', 'order']);
+  const cleanSeg = (s) => String(s).replace(/^\[|\]$/g, '');
   while ((m = re.exec(String(sql || '')))) {
-    const table = m[1].includes('.') ? m[1].split('.').pop() : m[1];
-    let alias = m[2];
+    const segments = m[1].split('.').filter((s) => s.length > 0);
+    const table = cleanSeg(segments[segments.length - 1] || m[1]);
+    let alias = m[2] ? cleanSeg(m[2]) : null;
     if (alias && KW.has(alias.toLowerCase())) alias = null;
     aliases.set((alias || table).toUpperCase(), table);
     aliases.set(table.toUpperCase(), table);
