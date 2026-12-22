@@ -31,6 +31,29 @@ insan/makinaların okuyabileceği global şema tanımı.
 
 ## Kurulum
 
+Tek komutla kurulum (**Linux / macOS** — `git`, Node.js 20.11+ ve npm gerekir):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/engintalay/databaseMCP/master/install-linux.sh | bash
+```
+
+Betik, repoyu `~/databaseMCP` altına klonlar (varsa `git pull --ff-only` ile günceller),
+ardından `./install.sh` çalıştırır. Farklı konum için `DATABASEMCP_DIR=/yol curl ... | bash`.
+
+Tek komutla kurulum (**Windows / PowerShell** — `git`, Node.js 20.11+ ve npm gerekir):
+
+```powershell
+irm https://raw.githubusercontent.com/engintalay/databaseMCP/master/install-windows.ps1 | iex
+```
+
+Betik, repoyu `%USERPROFILE%\databaseMCP` altına klonlar/günceller, `npm ci` çalıştırır
+ve master anahtar yoksa üretir. Farklı konum için `$env:DATABASEMCP_DIR='C:\yol'` ayarlayın.
+Kurulum sonrası: web arayüzü `node src\web\server.mjs`, MCP sunucusu `node src\server.js`.
+
+### Manuel kurulum
+
+Repoyu klonladıysanız:
+
 ```bash
 ./install.sh            # bağımlılıkları kurar, master anahtar üretir
 # veya
