@@ -1,6 +1,6 @@
 {
   "name": "databasemcp",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "MCP stdio sunucusu — PostgreSQL ve Sybase için sorgu/yazma araçları.",
   "scripts": {
     "install:deps": "bash install.sh",
