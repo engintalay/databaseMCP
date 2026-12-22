@@ -37,6 +37,17 @@
     genFilter: '',
     genJoinType: 'left',
     genJoinTypes: {},
+    trace: {
+      entries: [],
+      auto: false,
+      timer: null,
+      kind: 'all',
+      errorsOnly: false,
+      q: '',
+      debugEnabled: false,
+      max: 500,
+      total: 0,
+    },
   };
 
   function setStatus(text, kind) {
@@ -478,6 +489,7 @@
   /* ---------------- sekmeler ---------------- */
 
   function setTab(tab) {
+    if (state.tab === 'trace' && tab !== 'trace') stopTraceAuto();
     state.tab = tab;
     for (const b of tabsEl.querySelectorAll('.tab')) {
       b.classList.toggle('active', b.dataset.tab === tab);
@@ -490,6 +502,10 @@
     tabBody.classList.toggle('no-pad', state.tab === 'sql');
     if (state.tab === 'sql') {
       renderSql();
+      return;
+    }
+    if (state.tab === 'trace') {
+      renderTracePage();
       return;
     }
     if (state.tab === 'scan') {
@@ -1827,6 +1843,189 @@
       wrap.appendChild(el('div', 'hint', 'Bu tablo için ilişki/tahmin yok.'));
     }
     tabBody.appendChild(wrap);
+  }
+
+  /* ---------------- İşlem Günlüğü (trace) ---------------- */
+
+  function stopTraceAuto() {
+    if (state.trace.timer) {
+      clearInterval(state.trace.timer);
+      state.trace.timer = null;
+    }
+    state.trace.auto = false;
+  }
+
+  function traceQueryString() {
+    const t = state.trace;
+    const params = new URLSearchParams();
+    params.set('limit', '300');
+    if (t.kind && t.kind !== 'all') params.set('kind', t.kind);
+    if (t.errorsOnly) params.set('errorsOnly', '1');
+    if (t.q.trim()) params.set('q', t.q.trim());
+    return params.toString();
+  }
+
+  async function loadTrace() {
+    const t = state.trace;
+    try {
+      const res = await fetch('/api/trace?' + traceQueryString());
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Günlük alınamadı');
+      t.entries = Array.isArray(data.entries) ? data.entries : [];
+      t.debugEnabled = Boolean(data.debugEnabled);
+      t.max = data.max || t.max;
+      t.total = data.total ?? t.entries.length;
+      return true;
+    } catch (err) {
+      t.error = err.message || String(err);
+      return false;
+    }
+  }
+
+  function renderTracePage() {
+    const t = state.trace;
+    const wrap = el('div', 'trace-wrap');
+
+    const toolbar = el('div', 'trace-toolbar');
+    const refreshBtn = el('button', null, 'Yenile');
+    const autoLabel = el('label');
+    const autoCb = document.createElement('input');
+    autoCb.type = 'checkbox';
+    autoCb.checked = t.auto;
+    autoLabel.appendChild(autoCb);
+    autoLabel.appendChild(document.createTextNode('Otomatik yenile (2 sn)'));
+    const clearBtn = el('button', null, 'Temizle');
+
+    const kindSel = document.createElement('select');
+    for (const [val, label] of [
+      ['all', 'Tüm işlemler'],
+      ['query', 'Sorgu'],
+      ['plan', 'Plan'],
+      ['schema', 'Şema'],
+      ['table', 'Tablo'],
+      ['sqlgen', 'SQL üret'],
+      ['test', 'Bağlantı testi'],
+    ]) {
+      const o = document.createElement('option');
+      o.value = val;
+      o.textContent = label;
+      if (t.kind === val) o.selected = true;
+      kindSel.appendChild(o);
+    }
+
+    const errLabel = el('label');
+    const errCb = document.createElement('input');
+    errCb.type = 'checkbox';
+    errCb.checked = t.errorsOnly;
+    errLabel.appendChild(errCb);
+    errLabel.appendChild(document.createTextNode('Sadece hatalar'));
+
+    const search = document.createElement('input');
+    search.type = 'search';
+    search.placeholder = 'Filtrele (bağlantı, SQL, hata…)';
+    search.value = t.q;
+
+    const info = el('span', 'hint', '');
+
+    toolbar.appendChild(refreshBtn);
+    toolbar.appendChild(autoLabel);
+    toolbar.appendChild(clearBtn);
+    toolbar.appendChild(kindSel);
+    toolbar.appendChild(errLabel);
+    toolbar.appendChild(search);
+    toolbar.appendChild(info);
+    wrap.appendChild(toolbar);
+
+    const tableWrap = el('div', 'table-wrap');
+    const table = document.createElement('table');
+    table.className = 'trace-table';
+    const thead = document.createElement('thead');
+    const hr = document.createElement('tr');
+    for (const h of ['Zaman', 'Tür', 'İşlem', 'Bağlantı', 'VT', 'Süre', 'Satır', 'Durum', 'SQL / Hata']) {
+      const th = document.createElement('th');
+      th.textContent = h;
+      hr.appendChild(th);
+    }
+    thead.appendChild(hr);
+    table.appendChild(thead);
+    const tbody = document.createElement('tbody');
+    table.appendChild(tbody);
+    tableWrap.appendChild(table);
+    wrap.appendChild(tableWrap);
+
+    const paint = () => {
+      tbody.innerHTML = '';
+      info.textContent = `${t.entries.length} / ${t.total} kayıt · kapasite ${t.max}` +
+        (t.debugEnabled ? ' · DATABASEMCP_DEBUG açık' : '');
+      if (!t.entries.length) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 9;
+        td.className = 'empty';
+        td.textContent = t.error ? `Günlük alınamadı: ${t.error}` : 'Henüz işlem kaydı yok.';
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+        return;
+      }
+      for (const e of [...t.entries].reverse()) {
+        const tr = document.createElement('tr');
+        if (!e.success) tr.className = 'fail';
+        const ts = e.ts ? new Date(e.ts).toLocaleTimeString('tr-TR') : '—';
+        const cells = [
+          ts,
+          e.kind || '—',
+          e.op || '—',
+          e.connection || '—',
+          e.database || '—',
+          e.durationMs != null ? `${e.durationMs} ms` : '—',
+          e.rowCount != null ? String(e.rowCount) : '—',
+          e.success ? 'OK' : 'HATA',
+          e.error || e.sql || (e.meta ? JSON.stringify(e.meta) : '—'),
+        ];
+        cells.forEach((val, i) => {
+          const td = document.createElement('td');
+          td.textContent = val;
+          if (i === 7) td.className = e.success ? 'ok' : 'err';
+          if (i === 8) {
+            td.className = 'sql';
+            td.title = val;
+          }
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      }
+    };
+
+    const refresh = async () => {
+      await loadTrace();
+      paint();
+    };
+
+    refreshBtn.addEventListener('click', refresh);
+    clearBtn.addEventListener('click', async () => {
+      try {
+        await fetch('/api/trace/clear', { method: 'POST' });
+      } catch { /* yoksay */ }
+      await refresh();
+    });
+    kindSel.addEventListener('change', () => { t.kind = kindSel.value; refresh(); });
+    errCb.addEventListener('change', () => { t.errorsOnly = errCb.checked; refresh(); });
+    let searchTimer = null;
+    search.addEventListener('input', () => {
+      t.q = search.value;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(refresh, 250);
+    });
+    autoCb.addEventListener('change', () => {
+      t.auto = autoCb.checked;
+      if (t.timer) { clearInterval(t.timer); t.timer = null; }
+      if (t.auto) t.timer = setInterval(refresh, 2000);
+    });
+
+    tabBody.appendChild(wrap);
+    paint();
+    refresh();
+    if (t.auto && !t.timer) t.timer = setInterval(refresh, 2000);
   }
 
   /* ---------------- SQL (debug) ---------------- */

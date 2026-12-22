@@ -38,6 +38,7 @@ import {
 import { getSchema, getTableDetail, clearSchemaCache, listDatabases } from './schema.mjs';
 import { generateSql, buildCustomSql, parseSqlAliases, analyzeSybasePlan, analyzePgPlan, suggestForError } from './sqlgen.mjs';
 import { addRelation, deleteRelation, updateRelation, recordDetectedRelations, parseJoinRelations, saveRelations } from './relations.mjs';
+import { recordTrace, getTrace, clearTrace } from '../trace.mjs';
 
 const ROOT = path.join(import.meta.dirname, '..', '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -51,6 +52,32 @@ const GITHUB_URL = 'https://github.com/engintalay/databaseMCP';
 
 // Son sorgunun tam kaydı (ham sürücü çıktısı dahil) — oturum belleğinde.
 let lastQuery = null;
+
+// Web istekleri arasında Sybase Java köprüsünü yeniden kullan. Her istekte
+// yeni SybaseManager açıp kapatmak her sorguda yeni JVM başlatır (~1-3 sn).
+const webSybaseManagers = new Map();
+
+async function getWebSybaseManager(conn, dbName) {
+  const key = `${conn.id || conn.name || conn.host}::${dbName || ''}`;
+  let db = webSybaseManagers.get(key);
+  if (!db) {
+    const { SybaseManager } = await import('../mcp/db/sybase.mjs');
+    db = new SybaseManager([{ ...conn, dbname: dbName, name: conn.id }]);
+    webSybaseManagers.set(key, db);
+  }
+  return db;
+}
+
+function closeWebSybaseManagers() {
+  for (const db of webSybaseManagers.values()) {
+    try {
+      db.close?.();
+    } catch {
+      /* yut */
+    }
+  }
+  webSybaseManagers.clear();
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -193,30 +220,41 @@ async function runQuery({ connection, database, query }) {
   const startedAt = Date.now();
 
   let result;
-  if (conn.type === 'sybase') {
-    const { SybaseManager } = await import('../mcp/db/sybase.mjs');
-    const db = new SybaseManager([{ ...conn, dbname: dbName, name: conn.id }]);
-    try {
+  try {
+    if (conn.type === 'sybase') {
+      // Bağlantı başına önbelleklenen yönetici: Java köprüsü/havuz istekler
+      // arasında yeniden kullanılır (her sorguda yeni JVM başlatılmaz).
+      const db = await getWebSybaseManager(conn, dbName);
       result = isSelect
         ? await db.query(conn.id, query, 0, { debug: true })
         : await db.execute(conn.id, query, { debug: true });
-    } finally {
-      // İstek başına kurulan yönetici: Java köprüsünü kapat, yetim süreç bırakma.
-      db.close();
+    } else if (conn.type === 'pg') {
+      const { PgManager } = await import('../mcp/db/pg.mjs');
+      const db = new PgManager({ ...conn, database: dbName });
+      await db.connect();
+      try {
+        result = isSelect
+          ? await db.query(query, 0, { debug: true })
+          : await db.execute(query, { debug: true });
+      } finally {
+        await db.disconnect();
+      }
+    } else {
+      throw new Error(`Desteklenmeyen VT tipi: ${conn.type}`);
     }
-  } else if (conn.type === 'pg') {
-    const { PgManager } = await import('../mcp/db/pg.mjs');
-    const db = new PgManager({ ...conn, database: dbName });
-    await db.connect();
-    try {
-      result = isSelect
-        ? await db.query(query, 0, { debug: true })
-        : await db.execute(query, { debug: true });
-    } finally {
-      await db.disconnect();
-    }
-  } else {
-    throw new Error(`Desteklenmeyen VT tipi: ${conn.type}`);
+  } catch (err) {
+    recordTrace({
+      kind: 'query',
+      op: isSelect ? 'select' : 'execute',
+      connection,
+      database: dbName,
+      type: conn.type,
+      durationMs: Date.now() - startedAt,
+      success: false,
+      error: err?.message || String(err),
+      sql: query,
+    });
+    throw err;
   }
 
   const raw = result?.debug?.raw ?? null;
@@ -224,6 +262,20 @@ async function runQuery({ connection, database, query }) {
     result?.columns ||
     (Array.isArray(result?.debug?.fields) ? result.debug.fields.map((f) => f.name) : []) ||
     (Array.isArray(result?.rows) && result.rows[0] ? Object.keys(result.rows[0]) : []);
+
+  const durationMs = Date.now() - startedAt;
+  const rowCount = result?.rowCount ?? (Array.isArray(result?.rows) ? result.rows.length : 0);
+  recordTrace({
+    kind: 'query',
+    op: isSelect ? 'select' : 'execute',
+    connection,
+    database: dbName,
+    type: conn.type,
+    durationMs,
+    success: true,
+    rowCount,
+    sql: query,
+  });
 
   return {
     timestamp: new Date().toISOString(),
@@ -233,9 +285,9 @@ async function runQuery({ connection, database, query }) {
     database: dbName,
     query,
     executedSql: result?.debug?.executedSql ?? query,
-    durationMs: Date.now() - startedAt,
+    durationMs,
     success: true,
-    rowCount: result?.rowCount ?? (Array.isArray(result?.rows) ? result.rows.length : 0),
+    rowCount,
     columns,
     rows: result?.rows ?? [],
     // Ham servis (sürücü) sonucu — Debug düğmesinin gösterdiği veri.
@@ -280,6 +332,7 @@ const server = http.createServer(async (req, res) => {
         const body = await readBody(req);
         const saved = saveConnection(body);
         clearSchemaCache();
+        closeWebSybaseManagers();
         return sendJson(res, 200, { ok: true, connection: saved });
       } catch (err) {
         return sendJson(res, 400, { error: err?.message || String(err) });
@@ -287,10 +340,31 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/connections/test' && req.method === 'POST') {
+      const startedAt = Date.now();
+      let body = {};
       try {
-        const body = await readBody(req);
-        return sendJson(res, 200, await testConnection(body));
+        body = await readBody(req);
+        const out = await testConnection(body);
+        recordTrace({
+          kind: 'test',
+          op: 'connection-test',
+          connection: body?.name || body?.connection || null,
+          type: body?.type || null,
+          durationMs: Date.now() - startedAt,
+          success: out?.ok !== false,
+          error: out?.ok === false ? out?.error || 'Bağlantı testi başarısız' : null,
+        });
+        return sendJson(res, 200, out);
       } catch (err) {
+        recordTrace({
+          kind: 'test',
+          op: 'connection-test',
+          connection: body?.name || body?.connection || null,
+          type: body?.type || null,
+          durationMs: Date.now() - startedAt,
+          success: false,
+          error: err?.message || String(err),
+        });
         return sendJson(res, 200, { ok: false, error: err?.message || String(err) });
       }
     }
@@ -300,6 +374,7 @@ const server = http.createServer(async (req, res) => {
       try {
         const out = deleteConnection(name);
         clearSchemaCache();
+        closeWebSybaseManagers();
         return sendJson(res, 200, out);
       } catch (err) {
         return sendJson(res, 400, { error: err?.message || String(err) });
@@ -320,9 +395,29 @@ const server = http.createServer(async (req, res) => {
       const connection = url.searchParams.get('connection');
       const database = url.searchParams.get('database');
       if (!connection) return sendJson(res, 400, { error: 'connection parametresi gerekli.' });
+      const startedAt = Date.now();
       try {
-        return sendJson(res, 200, await getSchema(connection, database));
+        const schema = await getSchema(connection, database);
+        recordTrace({
+          kind: 'schema',
+          op: 'get-schema',
+          connection,
+          database,
+          durationMs: Date.now() - startedAt,
+          success: true,
+          rowCount: Array.isArray(schema?.tables) ? schema.tables.length : null,
+        });
+        return sendJson(res, 200, schema);
       } catch (err) {
+        recordTrace({
+          kind: 'schema',
+          op: 'get-schema',
+          connection,
+          database,
+          durationMs: Date.now() - startedAt,
+          success: false,
+          error: err?.message || String(err),
+        });
         return sendJson(res, 500, { error: err?.message || String(err) });
       }
     }
@@ -334,9 +429,30 @@ const server = http.createServer(async (req, res) => {
       if (!connection || !table) {
         return sendJson(res, 400, { error: 'connection ve table parametreleri gerekli.' });
       }
+      const startedAt = Date.now();
       try {
-        return sendJson(res, 200, await getTableDetail(connection, table, database));
+        const detail = await getTableDetail(connection, table, database);
+        recordTrace({
+          kind: 'table',
+          op: 'get-table',
+          connection,
+          database,
+          durationMs: Date.now() - startedAt,
+          success: true,
+          meta: { table },
+        });
+        return sendJson(res, 200, detail);
       } catch (err) {
+        recordTrace({
+          kind: 'table',
+          op: 'get-table',
+          connection,
+          database,
+          durationMs: Date.now() - startedAt,
+          success: false,
+          error: err?.message || String(err),
+          meta: { table },
+        });
         return sendJson(res, 500, { error: err?.message || String(err) });
       }
     }
@@ -401,8 +517,11 @@ const server = http.createServer(async (req, res) => {
 
     // AI'sız deterministik SQL üretimi: schema ilişkileri + tahminlerden türetir.
     if (pathname === '/api/sqlgen' && req.method === 'POST') {
+      const startedAt = Date.now();
+      let traceBody = {};
       try {
         const body = await readBody(req);
+        traceBody = body;
         const connection = String(body?.connection || '').trim();
         const table = String(body?.table || '').trim();
         if (!connection) return sendJson(res, 400, { error: 'connection gerekli.' });
@@ -439,16 +558,37 @@ const server = http.createServer(async (req, res) => {
           joinType: body?.joinType,
           columnsByTable: meta.columnsByTable,
         });
+        recordTrace({
+          kind: 'sqlgen',
+          op: 'generate',
+          connection,
+          database: body?.database || null,
+          durationMs: Date.now() - startedAt,
+          success: true,
+          meta: { table: canonical, depth: body?.depth ?? null },
+        });
         return sendJson(res, 200, { ok: true, ...result, table: canonical });
       } catch (err) {
+        recordTrace({
+          kind: 'sqlgen',
+          op: 'generate',
+          connection: traceBody?.connection || null,
+          database: traceBody?.database || null,
+          durationMs: Date.now() - startedAt,
+          success: false,
+          error: err?.message || String(err),
+        });
         return sendJson(res, 400, { error: err?.message || String(err) });
       }
     }
 
     // Dinamik SQL: seçilen tabloları grafikte bağlar, kriter + indeks ipuçlarıyla üretir.
     if (pathname === '/api/sqlgen/custom' && req.method === 'POST') {
+      const startedAt = Date.now();
+      let traceBody = {};
       try {
         const body = await readBody(req);
+        traceBody = body;
         const connection = String(body?.connection || '').trim();
         if (!connection) return sendJson(res, 400, { error: 'connection gerekli.' });
         const rawTables = Array.isArray(body?.tables) ? body.tables : [];
@@ -513,8 +653,26 @@ const server = http.createServer(async (req, res) => {
           joinType: body?.joinType,
           joinTypesByTable: body?.joinTypesByTable || {},
         });
+        recordTrace({
+          kind: 'sqlgen',
+          op: 'generate-custom',
+          connection,
+          database,
+          durationMs: Date.now() - startedAt,
+          success: true,
+          meta: { tables },
+        });
         return sendJson(res, 200, { ok: true, ...result });
       } catch (err) {
+        recordTrace({
+          kind: 'sqlgen',
+          op: 'generate-custom',
+          connection: traceBody?.connection || null,
+          database: traceBody?.database || null,
+          durationMs: Date.now() - startedAt,
+          success: false,
+          error: err?.message || String(err),
+        });
         return sendJson(res, 400, { error: err?.message || String(err) });
       }
     }
@@ -522,6 +680,7 @@ const server = http.createServer(async (req, res) => {
     // Query plan testi: SELECT'i çalıştırmadan planı alır, tarama/indeks analizi yapar.
     if (pathname === '/api/plan' && req.method === 'POST') {
       let planSql = '';
+      const planStartedAt = Date.now();
       try {
         const body = await readBody(req);
         const connection = String(body?.connection || '').trim();
@@ -560,16 +719,21 @@ const server = http.createServer(async (req, res) => {
 
         let plan = '';
         if (conn.type === 'sybase') {
-          const { SybaseManager } = await import('../mcp/db/sybase.mjs');
           const dbName = database || conn.dbname || null;
-          const db = new SybaseManager([{ ...conn, dbname: dbName, name: conn.id }]);
-          try {
-            const r = await db.showPlan(conn.id, sql);
-            plan = r.plan || '';
-          } finally {
-            db.close();
-          }
+          const db = await getWebSybaseManager(conn, dbName);
+          const r = await db.showPlan(conn.id, sql);
+          plan = r.plan || '';
           const analysis = analyzeSybasePlan(plan, sql, metaByTable);
+          recordTrace({
+            kind: 'plan',
+            op: 'showplan',
+            connection,
+            database: dbName,
+            type: 'sybase',
+            durationMs: Date.now() - planStartedAt,
+            success: true,
+            sql,
+          });
           return sendJson(res, 200, { ok: true, type: 'sybase', plan, analysis });
         }
 
@@ -585,12 +749,31 @@ const server = http.createServer(async (req, res) => {
             await db.disconnect();
           }
           const analysis = analyzePgPlan(plan, sql, metaByTable);
+          recordTrace({
+            kind: 'plan',
+            op: 'explain',
+            connection,
+            database: dbName,
+            type: 'pg',
+            durationMs: Date.now() - planStartedAt,
+            success: true,
+            sql,
+          });
           return sendJson(res, 200, { ok: true, type: 'pg', plan, analysis });
         }
 
         return sendJson(res, 400, { error: `Desteklenmeyen VT tipi: ${conn.type}` });
       } catch (err) {
         const message = err?.message || String(err);
+        recordTrace({
+          kind: 'plan',
+          op: 'plan',
+          connection: null,
+          durationMs: Date.now() - planStartedAt,
+          success: false,
+          error: message,
+          sql: planSql,
+        });
         let suggestion = null;
         try {
           suggestion = suggestForError(message, planSql);
@@ -614,6 +797,21 @@ const server = http.createServer(async (req, res) => {
         license: PKG.license,
         node: process.version,
       });
+    }
+
+    if (pathname === '/api/trace' && req.method === 'GET') {
+      return sendJson(res, 200, getTrace({
+        limit: url.searchParams.get('limit'),
+        sinceId: url.searchParams.get('sinceId'),
+        kind: url.searchParams.get('kind'),
+        connection: url.searchParams.get('connection'),
+        errorsOnly: url.searchParams.get('errorsOnly'),
+        q: url.searchParams.get('q'),
+      }));
+    }
+
+    if (pathname === '/api/trace/clear' && req.method === 'POST') {
+      return sendJson(res, 200, clearTrace());
     }
 
     if (pathname === '/api/debug/last' && req.method === 'GET') {
@@ -675,6 +873,7 @@ function killChildBridges() {
 
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   process.on(sig, () => {
+    closeWebSybaseManagers();
     killChildBridges();
     process.exit(0);
   });

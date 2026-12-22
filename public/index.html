@@ -188,6 +188,15 @@
   .finding.error { border-color: #6b2a2a; background: #2b1717; }
   .finding .sugg { color: var(--accent); font-family: var(--mono); font-size: 12px; margin-top: 4px; }
 
+  .trace-wrap { display: flex; flex-direction: column; gap: 10px; }
+  .trace-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .trace-toolbar select { min-width: 140px; }
+  .trace-toolbar input[type="search"] { min-width: 180px; }
+  .trace-toolbar label { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--muted); }
+  .trace-table td.err { color: #ffb3b3; }
+  .trace-table td.ok { color: #9fe3c2; }
+  .trace-table td.sql { max-width: 520px; }
+  .trace-table tr.fail { background: #241618; }
   .sql-wrap { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; flex: 1; min-height: 0; }
   .sql-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .results { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
@@ -291,6 +300,7 @@
       <button class="tab" data-tab="sample">Örnek Veri</button>
       <button class="tab" data-tab="graph">Grafik</button>
       <span class="spacer"></span>
+      <button class="tab debug" data-tab="trace" title="Sorgu ve işlem günlüğü (süre, hata, bağlantı)">İşlem Günlüğü</button>
       <button class="tab debug" data-tab="sql" title="Serbest SQL — debug amaçlı">SQL (debug)</button>
     </div>
     <div class="tab-body" id="tab-body">

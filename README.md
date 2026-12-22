@@ -91,6 +91,10 @@ Arayüz özellikleri:
   doğrulanmış kayıtlar ezilmez.
 - **Erişimler** ekranı: bağlantı ekleme/güncelleme/silme ve test (şifre şifreli saklanır)
 - **Debug** düğmesi: son sorgunun **ham servis (sürücü) sonucunu** JSON olarak gösterir
+- **İşlem Günlüğü** sekmesi: sorgu/plan/şema/SQL üretme işlemlerinin süre, bağlantı,
+  satır sayısı ve hata kayıtlarını gösterir (filtre, temizle, 2 sn otomatik yenileme).
+  SQL string literal'leri maskelenir, sonuç satırları loglanmaz. Ayrıntılı stderr
+  logu için `DATABASEMCP_DEBUG=1`; kapasite `DATABASEMCP_TRACE_MAX` (varsayılan 500).
 - **Hakkında** ekranı: sürüm, lisans, Node.js sürümü ve GitHub bağlantısı
 
 Varsayılan olarak yalnızca `127.0.0.1`'e bağlanır. `PORT` ve `HOST` ortam
