@@ -7,6 +7,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { loadConfig, resolveConnection } from '../config.mjs';
 import { recordDetectedRelations } from '../web/relations.mjs';
+import { recordTrace } from '../trace.mjs';
 
 const server = new Server(
   {
@@ -309,6 +310,19 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       };
       persistDebug(lastQueryDebug);
 
+      // Audit logu: VT, sorgu, süre, başarı, satır sayısı dosyaya yazılır.
+      recordTrace({
+        kind: 'mcp',
+        op: 'execute_query',
+        connection: selectedConnName,
+        database: conn.dbname || conn.database || null,
+        type: conn.type,
+        durationMs: Date.now() - startedAt,
+        success: true,
+        rowCount: result?.rowCount ?? (Array.isArray(result?.rows) ? result.rows.length : null),
+        sql: query,
+      });
+
       // JOIN ... ON eşleşmelerini schema.yaml'a "tespit edildi" olarak yaz.
       try {
         recordDetectedRelations({ connection: selectedConnName, sql: query });
@@ -329,6 +343,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         error: { name: err?.name, message: err?.message, stack: err?.stack },
       };
       persistDebug(lastQueryDebug);
+      recordTrace({
+        kind: 'mcp',
+        op: 'execute_query',
+        connection: selectedConnName,
+        database: conn.dbname || conn.database || null,
+        type: conn.type,
+        durationMs: Date.now() - startedAt,
+        success: false,
+        error: err?.message || String(err),
+        sql: query,
+      });
       throw err;
     }
   }

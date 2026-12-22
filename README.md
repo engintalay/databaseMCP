@@ -123,6 +123,11 @@ Arayüz özellikleri:
   satır sayısı ve hata kayıtlarını gösterir (filtre, temizle, 2 sn otomatik yenileme).
   SQL string literal'leri maskelenir, sonuç satırları loglanmaz. Ayrıntılı stderr
   logu için `DATABASEMCP_DEBUG=1`; kapasite `DATABASEMCP_TRACE_MAX` (varsayılan 500).
+- **Audit logu (dosya)**: her işlem (tarih, oturum başlığı, VT, sorgu, başarı, süre,
+  satır sayısı) ayar klasöründeki `logs/audit-<gün>.log` dosyasına yazılır
+  (web + MCP sorguları dahil). SQL literal'leri maskelenir. Kapatmak için
+  `DATABASEMCP_AUDIT_LOG=0`; dizin `DATABASEMCP_AUDIT_LOG_DIR`, oturum başlığı
+  `DATABASEMCP_SESSION_TITLE` ile değiştirilir.
 - **Hakkında** ekranı: sürüm, lisans, Node.js sürümü ve GitHub bağlantısı
 
 Varsayılan olarak yalnızca `127.0.0.1`'e bağlanır. `PORT` ve `HOST` ortam

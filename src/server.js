@@ -38,6 +38,21 @@ const excel = require('./excel');
 const csv = require('./csv');
 const io = require('./io');
 
+// Kalıcı audit logu (trace.mjs ESM'dir; dinamik import, en iyi çaba).
+// Başarısız olursa auditLog sessizce no-op olur; sorgu etkilenmez.
+let auditRecordTrace = null;
+import('./trace.mjs')
+  .then((m) => { auditRecordTrace = m.recordTrace; })
+  .catch(() => { auditRecordTrace = null; });
+
+function auditLog(entry) {
+  try {
+    if (auditRecordTrace) auditRecordTrace(entry);
+  } catch {
+    /* yut */
+  }
+}
+
 const SERVER_INFO = { name: 'databaseMCP', version: '1.0.0' };
 
 // ---- Global şema tanımı (schema.yaml) --------------------------------------
@@ -355,15 +370,36 @@ server.registerTool(
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   async ({ connection, query, limit }) => {
-    const conn = getConnection(connection);
-    let result;
-    if (conn.type === 'sybase') {
-      result = await sybase.query(connection, query, limit);
-    } else {
-      result = await pg.runQuery(conn, query, limit);
-      result.columns = result.columns || inferColumns(result.rows);
+    const startedAt = Date.now();
+    let conn = null;
+    try {
+      conn = getConnection(connection);
+      let result;
+      if (conn.type === 'sybase') {
+        result = await sybase.query(connection, query, limit);
+      } else {
+        result = await pg.runQuery(conn, query, limit);
+        result.columns = result.columns || inferColumns(result.rows);
+      }
+      auditLog({
+        kind: 'mcp', op: 'run_query', connection,
+        database: conn.dbname || conn.database || null, type: conn.type,
+        durationMs: Date.now() - startedAt, success: true,
+        rowCount: result && result.rows ? result.rows.length : (result && result.rowCount) ?? null,
+        sql: query,
+      });
+      return ok(queryResultText(connection, conn.environment, result));
+    } catch (err) {
+      auditLog({
+        kind: 'mcp', op: 'run_query', connection,
+        database: conn ? (conn.dbname || conn.database || null) : null,
+        type: conn ? conn.type : null,
+        durationMs: Date.now() - startedAt, success: false,
+        error: err && err.message ? err.message : String(err),
+        sql: query,
+      });
+      throw err;
     }
-    return ok(queryResultText(connection, conn.environment, result));
   }
 );
 
@@ -382,15 +418,39 @@ server.registerTool(
   async ({ connection, query }) => {
     requireWrite(connection); // prod kontrolü
     const conn = getConnection(connection);
-    if (conn.type === 'sybase') {
-      const res = await sybase.execute(connection, query);
-      const note = res.affectedUnknown
-        ? ' Etkilenen satır sayısı sürücü tarafından döndürülmedi; sorgu yürütüldü.'
-        : ` Etkilenen satır sayısı: ${res.rowCount}.`;
-      return ok(`Yürütüldü.${note}`);
+    const startedAt = Date.now();
+    try {
+      if (conn.type === 'sybase') {
+        const res = await sybase.execute(connection, query);
+        auditLog({
+          kind: 'mcp', op: 'execute', connection,
+          database: conn.dbname || conn.database || null, type: conn.type,
+          durationMs: Date.now() - startedAt, success: true,
+          rowCount: res.rowCount ?? null, sql: query,
+        });
+        const note = res.affectedUnknown
+          ? ' Etkilenen satır sayısı sürücü tarafından döndürülmedi; sorgu yürütüldü.'
+          : ` Etkilenen satır sayısı: ${res.rowCount}.`;
+        return ok(`Yürütüldü.${note}`);
+      }
+      const res = await pg.execute(conn, query);
+      auditLog({
+        kind: 'mcp', op: 'execute', connection,
+        database: conn.dbname || conn.database || null, type: conn.type,
+        durationMs: Date.now() - startedAt, success: true,
+        rowCount: res.rowCount ?? null, sql: query,
+      });
+      return ok(`Başarılı. Etkilenen satır sayısı: ${res.rowCount}.`);
+    } catch (err) {
+      auditLog({
+        kind: 'mcp', op: 'execute', connection,
+        database: conn.dbname || conn.database || null, type: conn.type,
+        durationMs: Date.now() - startedAt, success: false,
+        error: err && err.message ? err.message : String(err),
+        sql: query,
+      });
+      throw err;
     }
-    const res = await pg.execute(conn, query);
-    return ok(`Başarılı. Etkilenen satır sayısı: ${res.rowCount}.`);
   }
 );
 
@@ -411,23 +471,43 @@ server.registerTool(
   },
   async ({ connection, query, filename, format, limit }) => {
     if (!filename) throw new Error('filename zorunludur.');
-    const conn = getConnection(connection);
-    let result;
-    if (conn.type === 'sybase') {
-      result = await sybase.query(connection, query, limit);
-    } else {
-      result = await pg.runQuery(conn, query, limit);
-      result.columns = result.columns || inferColumns(result.rows);
+    const startedAt = Date.now();
+    let conn = null;
+    try {
+      conn = getConnection(connection);
+      let result;
+      if (conn.type === 'sybase') {
+        result = await sybase.query(connection, query, limit);
+      } else {
+        result = await pg.runQuery(conn, query, limit);
+        result.columns = result.columns || inferColumns(result.rows);
+      }
+      const columns = result.columns && result.columns.length ? result.columns : inferColumns(result.rows);
+      const fmt = format || io.detectFormat(filename) || 'xlsx';
+      let written;
+      if (fmt === 'csv') {
+        written = await csv.exportTo(result.rows, columns, filename);
+      } else {
+        written = await excel.exportTo(result.rows, columns, filename);
+      }
+      auditLog({
+        kind: 'mcp', op: 'export_query', connection,
+        database: conn.dbname || conn.database || null, type: conn.type,
+        durationMs: Date.now() - startedAt, success: true,
+        rowCount: written.rowCount ?? null, sql: query,
+      });
+      return ok(`[${conn.environment}] ${fmt.toUpperCase()} olarak kaydedildi: ${written.path} (${written.rowCount} satır)`);
+    } catch (err) {
+      auditLog({
+        kind: 'mcp', op: 'export_query', connection,
+        database: conn ? (conn.dbname || conn.database || null) : null,
+        type: conn ? conn.type : null,
+        durationMs: Date.now() - startedAt, success: false,
+        error: err && err.message ? err.message : String(err),
+        sql: query,
+      });
+      throw err;
     }
-    const columns = result.columns && result.columns.length ? result.columns : inferColumns(result.rows);
-    const fmt = format || io.detectFormat(filename) || 'xlsx';
-    let written;
-    if (fmt === 'csv') {
-      written = await csv.exportTo(result.rows, columns, filename);
-    } else {
-      written = await excel.exportTo(result.rows, columns, filename);
-    }
-    return ok(`[${conn.environment}] ${fmt.toUpperCase()} olarak kaydedildi: ${written.path} (${written.rowCount} satır)`);
   }
 );
 
