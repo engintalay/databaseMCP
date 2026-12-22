@@ -12,8 +12,9 @@
  *   DELETE /api/connections/:name -> bağlantı sil
  *   POST /api/connections/test    -> bağlantıyı test et (ping)
  *   GET  /api/databases     -> sunucudaki veritabanları (?connection=X)
- *   GET  /api/schema        -> tablolar + ilişkiler (?connection=X&database=Y)
+ *   GET  /api/schema        -> tablolar + ilişkiler (?connection=X&database=Y[&rowCounts=1])
  *   GET  /api/table         -> tablo detayı (?connection=X&database=Y&table=Z)
+ *   GET  /api/table-row-count -> tek tablonun yaklaşık satır sayısı (sp_spaceused / reltuples)
  *   POST /api/schema/refresh-> şema önbelleğini temizler
  *   POST /api/query         -> { connection, database, query } çalıştırır (debug)
  *   GET  /api/debug/last    -> son sorgunun ham JSON kaydı
@@ -35,7 +36,7 @@ import {
   deleteConnection,
   testConnection,
 } from '../config.mjs';
-import { getSchema, getTableDetail, clearSchemaCache, listDatabases } from './schema.mjs';
+import { getSchema, getTableDetail, getTableRowCount, wantsRowCounts, clearSchemaCache, listDatabases } from './schema.mjs';
 import { generateSql, buildCustomSql, parseSqlAliases, analyzeSybasePlan, analyzePgPlan, suggestForError } from './sqlgen.mjs';
 import { addRelation, deleteRelation, updateRelation, recordDetectedRelations, parseJoinRelations, saveRelations } from './relations.mjs';
 import { recordTrace, getTrace, clearTrace } from '../trace.mjs';
@@ -395,9 +396,13 @@ const server = http.createServer(async (req, res) => {
       const connection = url.searchParams.get('connection');
       const database = url.searchParams.get('database');
       if (!connection) return sendJson(res, 400, { error: 'connection parametresi gerekli.' });
+      // Satır sayıları varsayılan olarak çekilmez; yalnızca açık istekle.
+      const includeRowCounts = wantsRowCounts(
+        url.searchParams.get('rowCounts') ?? url.searchParams.get('includeRowCounts'),
+      );
       const startedAt = Date.now();
       try {
-        const schema = await getSchema(connection, database);
+        const schema = await getSchema(connection, database, { includeRowCounts });
         recordTrace({
           kind: 'schema',
           op: 'get-schema',
@@ -406,6 +411,7 @@ const server = http.createServer(async (req, res) => {
           durationMs: Date.now() - startedAt,
           success: true,
           rowCount: Array.isArray(schema?.tables) ? schema.tables.length : null,
+          meta: { includeRowCounts },
         });
         return sendJson(res, 200, schema);
       } catch (err) {
@@ -446,6 +452,46 @@ const server = http.createServer(async (req, res) => {
         recordTrace({
           kind: 'table',
           op: 'get-table',
+          connection,
+          database,
+          durationMs: Date.now() - startedAt,
+          success: false,
+          error: err?.message || String(err),
+          meta: { table },
+        });
+        return sendJson(res, 500, { error: err?.message || String(err) });
+      }
+    }
+
+    // Tek tablonun yaklaşık satır sayısı — yalnızca açık istekle.
+    // Sybase: sp_spaceused; PG: pg_class.reltuples. COUNT(*) çalıştırılmaz.
+    if (pathname === '/api/table-row-count' && req.method === 'GET') {
+      const connection = url.searchParams.get('connection');
+      const table = url.searchParams.get('table');
+      const database = url.searchParams.get('database');
+      if (!connection || !table) {
+        return sendJson(res, 400, { error: 'connection ve table parametreleri gerekli.' });
+      }
+      const startedAt = Date.now();
+      try {
+        const result = await getTableRowCount(connection, table, database);
+        recordTrace({
+          kind: 'table',
+          op: 'row-count',
+          connection,
+          database: result.database,
+          type: result.type,
+          durationMs: Date.now() - startedAt,
+          success: !result.error,
+          rowCount: result.rowCount,
+          error: result.error || undefined,
+          meta: { table, source: result.rowCountSource },
+        });
+        return sendJson(res, 200, result);
+      } catch (err) {
+        recordTrace({
+          kind: 'table',
+          op: 'row-count',
           connection,
           database,
           durationMs: Date.now() - startedAt,
@@ -697,6 +743,9 @@ const server = http.createServer(async (req, res) => {
         if (!rawConn) return sendJson(res, 400, { error: `Bağlantı bulunamadı: ${connection}` });
         const conn = resolveConnection(rawConn);
         const database = body?.database || null;
+        // Satır sayıları planda da varsayılan olarak hesaplanmaz; istenirse
+        // yalnızca sorgudaki tablolar için katalog/SP tahmini alınır.
+        const includeRowCounts = wantsRowCounts(body?.includeRowCounts ?? body?.rowCounts);
 
         let schema = { tables: [] };
         try { schema = await getSchema(connection, database); } catch { /* meta olmadan devam */ }
@@ -709,6 +758,12 @@ const server = http.createServer(async (req, res) => {
         const metaByTable = {};
         for (const t of refTables) {
           const meta = { rowCount: rowCountByName.get(String(t).toUpperCase()) ?? null, columns: [], indexes: [] };
+          if (includeRowCounts && meta.rowCount == null) {
+            try {
+              const rc = await getTableRowCount(connection, t, database);
+              meta.rowCount = rc.rowCount;
+            } catch { /* tahmin alınamazsa null kalır */ }
+          }
           try {
             const detail = await getTableDetail(connection, t, database);
             meta.columns = (detail.columns || []).map((c) => c.name);
@@ -733,6 +788,7 @@ const server = http.createServer(async (req, res) => {
             durationMs: Date.now() - planStartedAt,
             success: true,
             sql,
+            meta: { includeRowCounts },
           });
           return sendJson(res, 200, { ok: true, type: 'sybase', plan, analysis });
         }
@@ -758,6 +814,7 @@ const server = http.createServer(async (req, res) => {
             durationMs: Date.now() - planStartedAt,
             success: true,
             sql,
+            meta: { includeRowCounts },
           });
           return sendJson(res, 200, { ok: true, type: 'pg', plan, analysis });
         }

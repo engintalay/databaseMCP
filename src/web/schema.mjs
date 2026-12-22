@@ -204,11 +204,25 @@ export async function listDatabases(connectionName) {
   };
 }
 
+/** Satır sayısı isteniyor mu? (varsayılan: hayır) */
+export function wantsRowCounts(value) {
+  return value === true || value === 1 || value === '1' || value === 'true';
+}
+
 /**
- * Sybase: tablo ve view listesi + yaklaşık satır sayısı.
+ * Sybase: tablo ve view listesi.
+ *
+ * Satır sayısı varsayılan olarak ÇEKİLMEZ (`rowCount: null`) — milyarlarca
+ * satırlı tablolarda bile şema listeleme hızlı kalsın diye `COUNT(*)` gibi
+ * tarama sorguları çalıştırılmaz. Açıkça istenirse (`includeRowCounts`)
+ * istatistik tek sorguda katalogdan (`systabstats.rowcnt`, sp_spaceused ile
+ * aynı istatistiği okur) alınır; tarama yapılmaz.
  * @param {object} conn
+ * @param {string} [database]
+ * @param {{includeRowCounts?: *}} [opts]
  */
-async function sybaseTables(conn, database) {
+async function sybaseTables(conn, database, opts = {}) {
+  const includeRowCounts = wantsRowCounts(opts.includeRowCounts);
   const db = await sybaseManager(conn, database);
   const objects = await db.query(
     conn.id,
@@ -217,21 +231,26 @@ async function sybaseTables(conn, database) {
       ORDER BY name`,
     0,
   );
-  // ASE 16'da sysindexes.rows yok; satır sayısı systabstats.rowcnt'tedir.
-  // İstatistikler güncel değilse 0 dönebilir; bu durumda null gösterilir.
-  const counts = await db.query(
-    conn.id,
-    `SELECT id, rowcnt FROM systabstats WHERE indid = 0`,
-    0,
-  );
-  const rowById = new Map(
-    counts.rows.map((r) => [Number(r.id), Number(r.rowcnt) > 0 ? Number(r.rowcnt) : null]),
-  );
+
+  let rowById = null;
+  if (includeRowCounts) {
+    // ASE 16'da sysindexes.rows yok; satır sayısı systabstats.rowcnt'tedir.
+    // İstatistikler güncel değilse 0 dönebilir; bu durumda null gösterilir.
+    const counts = await db.query(
+      conn.id,
+      `SELECT id, rowcnt FROM systabstats WHERE indid = 0`,
+      0,
+    );
+    rowById = new Map(
+      counts.rows.map((r) => [Number(r.id), Number(r.rowcnt) > 0 ? Number(r.rowcnt) : null]),
+    );
+  }
 
   return objects.rows.map((r) => ({
     name: String(r.name).trim(),
     type: String(r.type).trim() === 'V' ? 'view' : 'table',
-    rowCount: rowById.get(Number(r.id)) ?? null,
+    rowCount: rowById ? (rowById.get(Number(r.id)) ?? null) : null,
+    rowCountSource: rowById ? 'systabstats.rowcnt (tahmini)' : null,
   }));
 }
 
@@ -339,16 +358,22 @@ async function sybaseTableDetail(conn, table, database) {
 }
 
 /**
- * PostgreSQL: tablo listesi + yaklaşık satır sayısı.
+ * PostgreSQL: tablo listesi.
+ *
+ * Satır sayısı varsayılan olarak ÇEKİLMEZ; açıkça istenirse ANALYZE
+ * istatistiğinden (`pg_class.reltuples`) yaklaşık değer alınır — asla
+ * `COUNT(*)` taraması yapılmaz.
  * @param {object} conn
+ * @param {{includeRowCounts?: *}} [opts]
  */
-async function pgTables(conn) {
+async function pgTables(conn, opts = {}) {
+  const includeRowCounts = wantsRowCounts(opts.includeRowCounts);
   const { withClient } = await import('../mcp/db/pg.mjs');
   return withClient(conn, async (client) => {
     const { rows } = await client.query(`
       SELECT c.relname AS name,
-             CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'view' ELSE 'table' END AS type,
-             c.reltuples::bigint AS row_count
+             CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'view' ELSE 'table' END AS type
+             ${includeRowCounts ? ', c.reltuples::bigint AS row_count' : ''}
         FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
        WHERE c.relkind IN ('r', 'p', 'v', 'm')
@@ -357,7 +382,8 @@ async function pgTables(conn) {
     return rows.map((r) => ({
       name: r.name,
       type: r.type,
-      rowCount: Number(r.row_count) >= 0 ? Number(r.row_count) : null,
+      rowCount: includeRowCounts && Number(r.row_count) >= 0 ? Number(r.row_count) : null,
+      rowCountSource: includeRowCounts ? 'pg_class.reltuples (tahmini)' : null,
     }));
   });
 }
@@ -578,23 +604,27 @@ function inferredRelations(tables, columnsByTable) {
 
 /**
  * Bağlantı için tüm şema bilgisini döndürür (önbellekli).
+ * Satır sayıları varsayılan olarak alınmaz; istenirse
+ * `getSchema(name, db, { includeRowCounts: true })` (katalog tahmini).
  * @param {string} connectionName
  * @param {string} [database] - seçili veritabanı (yoksa config'deki dbname)
+ * @param {{includeRowCounts?: *}} [opts]
  */
-export async function getSchema(connectionName, database) {
+export async function getSchema(connectionName, database, opts = {}) {
+  const includeRowCounts = wantsRowCounts(opts.includeRowCounts);
   const { connections } = loadConfig();
   const raw = connections[connectionName];
   if (!raw) throw new Error(`Bağlantı bulunamadı: ${connectionName}`);
   const conn = resolveConnection(raw);
   const dbName = database || conn.dbname || null;
 
-  const cacheKey = `${connectionName}::${dbName || ''}`;
+  const cacheKey = `${connectionName}::${dbName || ''}::${includeRowCounts ? 'rows' : 'norows'}`;
   const cached = tableCache.get(cacheKey);
   if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.data;
 
   const tables = conn.type === 'sybase'
-    ? await sybaseTables(conn, dbName)
-    : await pgTables(conn);
+    ? await sybaseTables(conn, dbName, { includeRowCounts })
+    : await pgTables(conn, { includeRowCounts });
 
   const { env, db, doc } = yamlForConnection(connectionName, conn);
   const documented = db?.tables || {};
@@ -659,6 +689,10 @@ export async function getSchema(connectionName, database) {
     schemaYamlFound: Boolean(db),
     commonPrimaryKey: doc?.common_primary_key || [],
     businessKeys: doc?.business_keys || {},
+    rowCountsIncluded: includeRowCounts,
+    rowCountSource: includeRowCounts
+      ? (conn.type === 'sybase' ? 'systabstats.rowcnt (tahmini)' : 'pg_class.reltuples (tahmini)')
+      : null,
     tables: tables.map((t) => {
       const def = documented[t.name];
       return {
@@ -675,6 +709,71 @@ export async function getSchema(connectionName, database) {
 
   tableCache.set(cacheKey, { at: Date.now(), data });
   return data;
+}
+
+/** sp_spaceused çıktısından satır sayısını (büyük/küçük harf duyarsız) ayıklar. */
+function parseSpaceUsedRowCount(row) {
+  if (!row || typeof row !== 'object') return null;
+  const wanted = ['rowtotal', 'rows', 'row_count', 'rowcount'];
+  for (const [k, v] of Object.entries(row)) {
+    if (!wanted.includes(k.toLowerCase())) continue;
+    const n = Number(String(v).replace(/[^\d-]/g, ''));
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+  return null;
+}
+
+/**
+ * Tek tablonun yaklaşık satır sayısı — yalnızca açık istekle çağrılır.
+ * Sybase: `sp_spaceused` (tarama yapmaz). PostgreSQL: `pg_class.reltuples`.
+ * `COUNT(*)` hiçbir durumda çalıştırılmaz.
+ * @param {string} connectionName
+ * @param {string} table
+ * @param {string} [database]
+ */
+export async function getTableRowCount(connectionName, table, database) {
+  const { connections } = loadConfig();
+  const raw = connections[connectionName];
+  if (!raw) throw new Error(`Bağlantı bulunamadı: ${connectionName}`);
+  const conn = resolveConnection(raw);
+  const dbName = database || conn.dbname || null;
+  const base = { connection: connectionName, database: dbName, table, type: conn.type };
+
+  if (conn.type === 'sybase') {
+    const db = await sybaseManager(conn, dbName);
+    try {
+      const r = await db.query(conn.id, `sp_spaceused ${sqlStr(table)}`, 0);
+      const rowCount = parseSpaceUsedRowCount(r.rows && r.rows[0]);
+      return { ...base, rowCount, rowCountSource: 'sp_spaceused', error: null };
+    } catch (e) {
+      return { ...base, rowCount: null, rowCountSource: 'sp_spaceused', error: e.message };
+    }
+  }
+
+  if (conn.type === 'pg') {
+    const { withClient } = await import('../mcp/db/pg.mjs');
+    return withClient(conn, async (client) => {
+      const { rows } = await client.query(
+        `SELECT c.reltuples::bigint AS row_count
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE c.relname = $1 AND c.relkind IN ('r', 'p', 'm')
+            AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+          ORDER BY c.oid
+          LIMIT 1`,
+        [table],
+      );
+      const n = rows[0] ? Number(rows[0].row_count) : NaN;
+      return {
+        ...base,
+        rowCount: Number.isFinite(n) && n >= 0 ? n : null,
+        rowCountSource: 'pg_class.reltuples (tahmini)',
+        error: null,
+      };
+    });
+  }
+
+  throw new Error(`Desteklenmeyen VT tipi: ${conn.type}`);
 }
 
 /**
@@ -752,7 +851,7 @@ export function clearSchemaCache(connectionName, database) {
   }
   const prefix = `${connectionName}::`;
   for (const k of tableCache.keys()) {
-    if (k.startsWith(prefix) && (!database || k === `${prefix}${database}`)) tableCache.delete(k);
+    if (k.startsWith(prefix) && (!database || k.startsWith(`${prefix}${database}::`))) tableCache.delete(k);
   }
   for (const k of detailCache.keys()) {
     if (k.startsWith(prefix) && (!database || k.startsWith(`${prefix}${database}::`))) {

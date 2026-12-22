@@ -9,6 +9,7 @@
   const tableList = $('table-list');
   const sideMeta = $('side-meta');
   const searchEl = $('table-search');
+  const rowCountsEl = $('show-row-counts');
   const tabBody = $('tab-body');
   const tabsEl = $('tabs');
 
@@ -19,6 +20,7 @@
     detailCache: new Map(),
     tab: 'columns',
     filter: '',
+    showRowCounts: false,
     sqlResult: null,
     database: null,
     databases: null,
@@ -372,6 +374,7 @@
     const connection = connSel.value;
     if (!connection) return;
     const database = dbSel.value || state.database || null;
+    const prevSelected = state.selected;
     state.database = database;
     state.schema = null;
     state.selected = null;
@@ -391,6 +394,8 @@
       }
       const qs = new URLSearchParams({ connection });
       if (database) qs.set('database', database);
+      // Satır sayıları yalnızca kullanıcı işaretlemişse istenir.
+      if (state.showRowCounts) qs.set('rowCounts', '1');
       const res = await fetch(`/api/schema?${qs}`);
       const data = await res.json();
       if (!res.ok || data.error) throw new Error(data.error || 'Şema alınamadı');
@@ -405,7 +410,10 @@
       if (missing) sideMeta.classList.add('warn-text');
       else sideMeta.classList.remove('warn-text');
       setStatus('Şema hazır', 'ok');
-      if (data.tables.length) selectTable(data.tables[0].name);
+      if (data.tables.length) {
+        const keep = data.tables.some((t) => t.name === prevSelected) ? prevSelected : data.tables[0].name;
+        selectTable(keep);
+      }
     } catch (err) {
       sideMeta.textContent = 'Şema alınamadı';
       tableList.innerHTML = '';
@@ -438,7 +446,7 @@
         row.dataset.table = t.name;
         row.appendChild(el('span', 'nm', t.name));
         if (t.type === 'view') row.appendChild(el('span', 'badge view', 'view'));
-        row.appendChild(el('span', 'rc', fmtNum(t.rowCount)));
+        if (state.showRowCounts) row.appendChild(el('span', 'rc', fmtNum(t.rowCount)));
         row.addEventListener('click', () => selectTable(t.name));
         tableList.appendChild(row);
       }
@@ -562,9 +570,36 @@
     }
     if (t && t.rowCount !== null && t.rowCount !== undefined) {
       const c = el('span', 'chip');
+      if (t.rowCountSource) c.title = t.rowCountSource;
       c.appendChild(document.createTextNode('~satır: '));
       c.appendChild(el('b', null, fmtNum(t.rowCount)));
       kv.appendChild(c);
+    } else if (t && t.type !== 'view') {
+      // Satır sayısı yalnızca istenirse alınır (Sybase: sp_spaceused, PG: reltuples).
+      const btn = el('button', 'chip', 'Satır sayısını getir');
+      btn.type = 'button';
+      btn.title = 'Yaklaşık satır sayısını katalog istatistiğinden al (COUNT(*) taraması yapılmaz)';
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        btn.textContent = 'Alınıyor…';
+        try {
+          const qs = new URLSearchParams({ connection: connSel.value, table: d.table });
+          const database = state.database || dbSel.value || null;
+          if (database) qs.set('database', database);
+          const res = await fetch(`/api/table-row-count?${qs}`);
+          const data = await res.json();
+          if (!res.ok || data.error) throw new Error(data.error || 'Satır sayısı alınamadı');
+          t.rowCount = data.rowCount;
+          t.rowCountSource = data.rowCountSource;
+          renderSidebar();
+          renderTab();
+        } catch (err) {
+          btn.disabled = false;
+          btn.textContent = 'Satır sayısını getir';
+          setStatus('Satır sayısı alınamadı: ' + (err.message || String(err)), 'err');
+        }
+      });
+      kv.appendChild(btn);
     }
     kv.appendChild(el('span', 'chip', `${d.columns.length} kolon`));
     wrap.appendChild(kv);
@@ -2167,6 +2202,10 @@
   searchEl.addEventListener('input', () => {
     state.filter = searchEl.value;
     renderSidebar();
+  });
+  rowCountsEl?.addEventListener('change', () => {
+    state.showRowCounts = rowCountsEl.checked;
+    loadSchema(false);
   });
   tabsEl.addEventListener('click', (e) => {
     const b = e.target.closest('.tab');

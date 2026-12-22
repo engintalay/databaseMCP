@@ -91,6 +91,10 @@ Arayüz özellikleri:
   doğrulanmış kayıtlar ezilmez.
 - **Erişimler** ekranı: bağlantı ekleme/güncelleme/silme ve test (şifre şifreli saklanır)
 - **Debug** düğmesi: son sorgunun **ham servis (sürücü) sonucunu** JSON olarak gösterir
+- **Satır sayıları varsayılan olarak çekilmez** (hiçbir tabloya `COUNT(*)` atılmaz):
+  gerekirse kenar çubuğundaki işaretlemeyle katalog tahmininden (Sybase `systabstats`,
+  PG `pg_class.reltuples`), tablo başlığındaki düğmeyle tek tablo için `sp_spaceused` /
+  `reltuples` ile yaklaşık değer alınır.
 - **İşlem Günlüğü** sekmesi: sorgu/plan/şema/SQL üretme işlemlerinin süre, bağlantı,
   satır sayısı ve hata kayıtlarını gösterir (filtre, temizle, 2 sn otomatik yenileme).
   SQL string literal'leri maskelenir, sonuç satırları loglanmaz. Ayrıntılı stderr
