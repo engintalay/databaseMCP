@@ -344,10 +344,13 @@ class SybaseManager {
       if (!this.has(name)) {
         throw new Error(`Sybase bağlantısı bulunamadı: "${name}"`);
       }
+      // GO batch ayırıcısı sunucu sözdizimi değil (istemci ayırıcıdır);
+      // JDBC'ye gönderilmeden ardışık cümlelere çevrilir.
+      const convertedSql = convertGoBatches(sql);
       const run = () => {
         const holder = {};
         return withTimeout(
-          this.executeOnce(name, sql, holder),
+          this.executeOnce(name, convertedSql, holder),
           this.timeoutMs,
           () => this.killHung(name, holder.client),
         );
@@ -451,9 +454,10 @@ class SybaseManager {
     return withNoProxy(async () => {
       let rawSql = applySybaseLimit(sql, limit);
       const data = await this.execRaw(name, rawSql);
-      const normalized = normalizeResult(data);
+      // Birden çok result set: hepsi alınır (rows birleştirilir, resultSets ayrı).
+      const normalized = normalizeResult(data, { all: true });
       if (opts.debug) {
-        return { ...normalized, debug: { executedSql: rawSql, raw: data } };
+        return { ...normalized, debug: { executedSql: convertGoBatches(rawSql), raw: data } };
       }
       return normalized;
     });
@@ -469,15 +473,20 @@ class SybaseManager {
     return withNoProxy(async () => {
       const rawSql = sql.trim().replace(/;+\s*$/, '');
       const data = await this.execRaw(name, rawSql);
-      const normalized = normalizeResult(data);
+      // GO ile ayrılmış birden çok sorgu/result set desteklenir.
+      const normalized = normalizeResult(data, { all: true });
       const out = {
         success: true,
-        // Sürücü write için etkilenen satır sayısını döndürmez.
-        rowCount: 0,
+        // Yazma/DDL'de etkilenen satır sayısı sürücüce dönmez (0 kalır);
+        // SELECT içeren batch'lerde dönen toplam satır sayısıdır.
+        rowCount: normalized.rows.length,
         affectedUnknown: true,
+        rows: normalized.rows,
+        columns: normalized.columns,
+        resultSets: normalized.resultSets,
       };
       if (opts.debug) {
-        out.debug = { executedSql: rawSql, raw: data, normalized };
+        out.debug = { executedSql: convertGoBatches(rawSql), raw: data, normalized };
       }
       return out;
     });
@@ -571,36 +580,91 @@ function applySybaseLimit(sql, limit) {
   return `SELECT ${top} * FROM (${rawSql}) AS _limit`;
 }
 
-function normalizeResult(data) {
-  const rows = [];
-  const columnSet = new Set();
+/**
+ * GO batch ayırıcısını JDBC batch'ine çevirir.
+ *
+ * `GO` sunucu komutu değildir (isql/sqlcmd istemci ayırıcıdır); JDBC'ye
+ * aynen giderse sözdizimi hatası verir. Satırdaki tek başına `GO`
+ * (büyük/küçük harf duyarsız, sonda `-- yorum` olabilir) batch sınırıdır;
+ * `GO 3` batch'i 3 kez tekrarlar (en çok 100). Batch'ler ayrı cümleler
+ * olarak aynı yürütmeye gönderilir (ASE'de `;` ayırıcı değildir, sözdizimi
+ * hatası verir); böylece aynı oturumda birden çok sorgu çalışır ve köprü
+ * birden çok result set döndürür. GO olmayan SQL aynen döner.
+ * @param {*} sql
+ * @returns {string}
+ */
+function convertGoBatches(sql) {
+  const text = String(sql == null ? '' : sql);
+  if (!/\bGO\b/i.test(text)) return text;
 
-  const addRows = (resultSet) => {
-    if (!Array.isArray(resultSet)) return;
-    for (const row of resultSet) {
-      if (row && typeof row === 'object') {
-        rows.push(row);
-        for (const k of Object.keys(row)) columnSet.add(k);
-      }
-    }
+  const batches = [];
+  let current = [];
+  let found = false;
+  const flush = (repeatRaw) => {
+    const batch = current.join('\n').trim().replace(/;+\s*$/, '');
+    current = [];
+    if (!batch) return;
+    let n = parseInt(repeatRaw || '1', 10);
+    if (!Number.isFinite(n) || n < 1) n = 1;
+    if (n > 100) n = 100;
+    for (let i = 0; i < n; i++) batches.push(batch);
   };
 
-  // Tek result set (düzeltme: array of rows) veya birden fazla (array of arrays).
-  if (Array.isArray(data)) {
-    if (data.length === 0) {
-      // Boş (write veya sıfır satırlı select).
-    } else if (Array.isArray(data[0])) {
-      // Birden fazla result set. İlkini al.
-      addRows(data[0]);
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^\s*GO(?:\s+(\d+))?\s*(?:--.*)?$/i.exec(line);
+    if (m) {
+      found = true;
+      flush(m[1]);
     } else {
-      // Tek result set.
-      addRows(data);
+      current.push(line);
     }
-  } else if (data && typeof data === 'object') {
-    addRows([data]);
   }
+  flush('1');
 
-  return { rows, columns: Array.from(columnSet) };
+  if (!found) return text;
+  return batches.join('\n');
+}
+
+/** Köprü çıktısını result set listesine çevirir: [{rows, columns}, ...]. */
+function normalizeResultSets(data) {
+  const toSet = (rowsArr) => {
+    const rows = [];
+    const columnSet = new Set();
+    if (Array.isArray(rowsArr)) {
+      for (const row of rowsArr) {
+        if (row && typeof row === 'object') {
+          rows.push(row);
+          for (const k of Object.keys(row)) columnSet.add(k);
+        }
+      }
+    }
+    return { rows, columns: Array.from(columnSet) };
+  };
+
+  if (Array.isArray(data)) {
+    if (data.length === 0) return [];
+    if (Array.isArray(data[0])) return data.filter(Array.isArray).map(toSet);
+    return [toSet(data)];
+  }
+  if (data && typeof data === 'object') return [toSet([data])];
+  return [];
+}
+
+function normalizeResult(data, opts = {}) {
+  const sets = normalizeResultSets(data);
+  if (opts && opts.all) {
+    // Tüm result setler: rows birleştirilir, resultSets ayrıca döner.
+    const rows = [];
+    const columnSet = new Set();
+    for (const s of sets) {
+      rows.push(...s.rows);
+      for (const c of s.columns) columnSet.add(c);
+    }
+    return { rows, columns: Array.from(columnSet), resultSets: sets };
+  }
+  // Varsayılan: yalnızca ilk result set (listTables/describeTable uyumu).
+  const first = sets[0] || { rows: [], columns: [] };
+  return { rows: first.rows, columns: first.columns };
 }
 
 /**
@@ -631,4 +695,4 @@ function quoteSybase(v) {
   return `'${String(v).replace(/'/g, "''")}'`;
 }
 
-export { SybaseManager, normalizeResult, buildBulkInsert, quoteSybase, JAR_PATH };
+export { SybaseManager, normalizeResult, normalizeResultSets, convertGoBatches, buildBulkInsert, quoteSybase, JAR_PATH };

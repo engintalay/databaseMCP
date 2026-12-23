@@ -291,6 +291,8 @@ async function runQuery({ connection, database, query }) {
     rowCount,
     columns,
     rows: result?.rows ?? [],
+    // GO ile ayrılmış çoklu sorguda tüm result setler (varsa).
+    resultSets: result?.resultSets ?? null,
     // Ham servis (sürücü) sonucu — Debug düğmesinin gösterdiği veri.
     raw,
   };

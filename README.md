@@ -17,6 +17,8 @@ insan/makinaların okuyabileceği global şema tanımı.
   - `execute` — yazma / DDL (test ortamında; prod bağlantısında reddedilir)
   - `export_query` — SELECT → `.xlsx`/`.csv` (`output/` klasörüne)
   - `import_file_to_table` — `.csv`/`.xlsx` → tabloya toplu ekleme (prod reddedilir)
+- **GO batch ayırıcısı (Sybase)**: satırdaki `GO` batch sınırı olarak işlenir; birden
+  çok sorgu aynı anda çalıştırılır ve tüm result setler `resultSets` olarak döner.
 - **Ortam grupları**: bağlantılar `test` / `prod` anahtarları altında tanımlanır; her bağlantının
   `environment` bilgisini ayrı tekrar yazmaya gerek yoktur.
 - **Çift katman konfigürasyon**:
