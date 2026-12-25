@@ -1020,7 +1020,7 @@ function yamlRelations(db) {
  * @param {Map<string, Array<{name:string}>>} columnsByTable
  * @returns {Array<object>}
  */
-function inferredRelations(tables, columnsByTable) {
+function inferredRelations(tables, columnsByTable, documented = {}) {
   const names = new Set(tables.map((t) => t.name.toUpperCase()));
   // Hedef tablonun bilinen kolonları (büyük harf -> gerçek ad).
   const colsByTableUpper = new Map();
@@ -1053,6 +1053,14 @@ function inferredRelations(tables, columnsByTable) {
       const key = `${table}|${upper}|${candidate}|${String(toVia).toUpperCase()}`;
       if (seen.has(key)) continue;
       seen.add(key);
+      // Skor: tam ad eşleşmesi (X_OID -> X.X_OID) > X_ID -> X.OID > ARSIVOID;
+      // hedef kolon PK ise ek puan.
+      let score = 1;
+      if (targetCols.get(upper)) score = 3;
+      else if (targetCols.get('OID')) score = 2;
+      const targetPk = (documented?.[candidate]?.primary_key || [])
+        .map((c) => String(c).toUpperCase());
+      if (targetPk.includes(String(toVia).toUpperCase())) score += 1;
       out.push({
         from: table,
         via: col.name,
@@ -1062,6 +1070,7 @@ function inferredRelations(tables, columnsByTable) {
         source: 'inferred',
         note: 'Sütun adından çıkarıldı (doğrulanmadı).',
         kind: 'prediction',
+        score,
       });
     }
   }
@@ -1164,7 +1173,7 @@ export async function getSchema(connectionName, database, opts = {}) {
   const knownKeys = new Set(
     relations.map((r) => `${r.from}|${r.to}|${pairsKey(r.pairs)}`.toUpperCase()),
   );
-  const predictions = inferredRelations(tables, columnsByTable).filter(
+  const predictions = inferredRelations(tables, columnsByTable, documented).filter(
     (p) => !knownKeys.has(
       `${p.from}|${p.to}|${pairsKey(relPairs(p))}`.toUpperCase(),
     ),

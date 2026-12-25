@@ -1884,9 +1884,14 @@
     const verified = (s?.relations || []).filter(
       (r) => r.from.toUpperCase() === name || r.to.toUpperCase() === name,
     );
-    const preds = (s?.predictions || []).filter(
+    const allPreds = (s?.predictions || []).filter(
       (r) => r.from.toUpperCase() === name || r.to.toUpperCase() === name,
     );
+    // Tahminleri skora göre sırala; grafikte en iyi MAX_PREDS tanesi çizilir.
+    const MAX_PREDS = 8;
+    const sortedPreds = [...allPreds].sort((a, b) => (b.score || 0) - (a.score || 0));
+    const preds = sortedPreds.slice(0, MAX_PREDS);
+    const hiddenPredCount = sortedPreds.length - preds.length;
 
     const wrap = el('div', 'graph-wrap');
     const legend = el('div', 'graph-legend');
@@ -1902,6 +1907,9 @@
     legend.appendChild(l1);
     legend.appendChild(l2);
     legend.appendChild(l3);
+    const resetBtn = el('button', 'mini', 'Sıfırla');
+    resetBtn.title = 'Yakınlaştırmayı sıfırla';
+    legend.appendChild(resetBtn);
     wrap.appendChild(legend);
 
     const W = 1000, H = 560, cx = W / 2, cy = H / 2;
@@ -1933,15 +1941,27 @@
       positions.set(n.name.toUpperCase(), { x: cx + R * Math.cos(a), y: cy + R * Math.sin(a) });
     });
 
+    const edgeGroups = [];
+    const nodeGroups = new Map();
+
     const drawEdge = (from, to, pred, label) => {
       const p1 = positions.get(from.toUpperCase());
       const p2 = positions.get(to.toUpperCase());
       if (!p1 || !p2) return;
+      const g = document.createElementNS(ns, 'g');
+      g.setAttribute('class', 'edge-group');
+      g.dataset.a = from.toUpperCase();
+      g.dataset.b = to.toUpperCase();
       const line = document.createElementNS(ns, 'line');
       line.setAttribute('x1', p1.x); line.setAttribute('y1', p1.y);
       line.setAttribute('x2', p2.x); line.setAttribute('y2', p2.y);
       line.setAttribute('class', 'edge' + (pred ? ' pred' : ''));
-      svg.appendChild(line);
+      if (label) {
+        const title = document.createElementNS(ns, 'title');
+        title.textContent = label;
+        line.appendChild(title);
+      }
+      g.appendChild(line);
       if (label) {
         const t = document.createElementNS(ns, 'text');
         t.setAttribute('x', (p1.x + p2.x) / 2);
@@ -1949,8 +1969,10 @@
         t.setAttribute('text-anchor', 'middle');
         t.setAttribute('class', 'edge-label');
         t.textContent = label;
-        svg.appendChild(t);
+        g.appendChild(t);
       }
+      svg.appendChild(g);
+      edgeGroups.push(g);
     };
 
     const edgeLabel = (r) => {
@@ -1966,9 +1988,30 @@
     for (const r of verified) drawEdge(r.from, r.to, false, edgeLabel(r));
     for (const r of preds) drawEdge(r.from, r.to, true, edgeLabel(r));
 
+    const highlight = (node) => {
+      const linked = new Set([node]);
+      for (const g of edgeGroups) {
+        const hit = g.dataset.a === node || g.dataset.b === node;
+        g.classList.toggle('highlight', hit);
+        g.classList.toggle('dim', !hit);
+        if (hit) {
+          linked.add(g.dataset.a);
+          linked.add(g.dataset.b);
+        }
+      }
+      for (const [n, g] of nodeGroups) {
+        g.classList.toggle('dim', !linked.has(n));
+      }
+    };
+    const clearHighlight = () => {
+      for (const g of edgeGroups) g.classList.remove('highlight', 'dim');
+      for (const g of nodeGroups.values()) g.classList.remove('dim');
+    };
+
     const drawNode = (label, x, y, center, pred, missing) => {
       const g = document.createElementNS(ns, 'g');
       g.setAttribute('class', 'node' + (center ? ' center' : '') + (pred ? ' pred' : '') + (missing ? ' missing' : ''));
+      g.dataset.node = label.toUpperCase();
       const w = Math.max(90, label.length * 7 + 20);
       const rect = document.createElementNS(ns, 'rect');
       rect.setAttribute('x', x - w / 2); rect.setAttribute('y', y - 14);
@@ -1984,7 +2027,10 @@
         g.style.cursor = 'pointer';
         g.addEventListener('click', () => selectTable(label));
       }
+      g.addEventListener('mouseenter', () => highlight(label.toUpperCase()));
+      g.addEventListener('mouseleave', clearHighlight);
       svg.appendChild(g);
+      nodeGroups.set(label.toUpperCase(), g);
     };
 
     drawNode(name, cx, cy, true, false, false);
@@ -1992,6 +2038,73 @@
       const p = positions.get(n.name.toUpperCase());
       drawNode(n.name, p.x, p.y, false, n.pred, n.missing);
     }
+
+    // Gizlenen tahminler için özet düğüm (tıklayınca İlişkiler sekmesi).
+    if (hiddenPredCount > 0) {
+      const label = `+${hiddenPredCount} tahmin daha`;
+      const g = document.createElementNS(ns, 'g');
+      g.setAttribute('class', 'node pred more');
+      const w = Math.max(110, label.length * 7 + 20);
+      const x = cx, y = H - 26;
+      const rect = document.createElementNS(ns, 'rect');
+      rect.setAttribute('x', x - w / 2); rect.setAttribute('y', y - 14);
+      rect.setAttribute('width', w); rect.setAttribute('height', 28);
+      rect.setAttribute('rx', 7);
+      g.appendChild(rect);
+      const t = document.createElementNS(ns, 'text');
+      t.setAttribute('x', x); t.setAttribute('y', y + 4);
+      t.setAttribute('text-anchor', 'middle');
+      t.textContent = label;
+      g.appendChild(t);
+      g.style.cursor = 'pointer';
+      g.addEventListener('click', () => setTab('relations'));
+      svg.appendChild(g);
+    }
+
+    // Zoom (tekerlek) + pan (sürükle) — viewBox manipülasyonu.
+    let vb = { x: 0, y: 0, w: W, h: H };
+    const applyVb = () => svg.setAttribute('viewBox', `${vb.x} ${vb.y} ${vb.w} ${vb.h}`);
+    svg.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const k = e.deltaY > 0 ? 1.15 : 1 / 1.15;
+      const mx = vb.x + ((e.clientX - rect.left) / rect.width) * vb.w;
+      const my = vb.y + ((e.clientY - rect.top) / rect.height) * vb.h;
+      const nw = Math.min(W * 4, Math.max(W / 4, vb.w * k));
+      const nh = nw * (H / W);
+      vb.x = mx - ((mx - vb.x) * (nw / vb.w));
+      vb.y = my - ((my - vb.y) * (nh / vb.h));
+      vb.w = nw; vb.h = nh;
+      applyVb();
+    }, { passive: false });
+
+    let drag = null;
+    const onMove = (e) => {
+      if (!drag) return;
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      vb.x = drag.vb.x - ((e.clientX - drag.x) / rect.width) * drag.vb.w;
+      vb.y = drag.vb.y - ((e.clientY - drag.y) / rect.height) * drag.vb.h;
+      applyVb();
+    };
+    const onUp = () => {
+      drag = null;
+      svg.classList.remove('dragging');
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    svg.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      drag = { x: e.clientX, y: e.clientY, vb: { ...vb } };
+      svg.classList.add('dragging');
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    });
+    resetBtn.addEventListener('click', () => {
+      vb = { x: 0, y: 0, w: W, h: H };
+      applyVb();
+    });
 
     wrap.appendChild(svg);
     if (!neighbors.length) {
