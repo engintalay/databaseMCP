@@ -1290,6 +1290,7 @@
       try {
         const r = await postJson('/api/relations/scan', {
           connection: connSel.value,
+          database: state.database || dbSel.value || null,
           query: q,
         });
         state.scanResult = r;

@@ -598,19 +598,31 @@ const server = http.createServer(async (req, res) => {
 
         // Toplu kayıt yok: bulunan ilişkiler yalnızca döndürülür; arayüz
         // her birini düzenlenebilir taslak olarak gösterip tek tek ekletir.
-        const found = parseJoinRelations(sql);
-        if (!found.length) {
+        const rawFound = parseJoinRelations(sql);
+        if (!rawFound.length) {
           return sendJson(res, 200, { ok: true, found: [], saved: [], message: 'Sorguda JOIN ilişkisi bulunamadı.' });
         }
-        // Şemada tanımlı olmayan tablolar ilişki kaydını engeller; kullanıcıya bildir.
+        // Çapraz VT referansı (`VT..TABLO`) dış tablodur; yerel tablo `from` olur.
+        const isExternal = (name) => String(name || '').includes('.');
+        const found = rawFound.map((r) => {
+          if (isExternal(r.from) && !isExternal(r.to)) {
+            return {
+              from: r.to,
+              to: r.from,
+              pairs: r.pairs.map((p) => ({ from: p.to, to: p.from })),
+            };
+          }
+          return r;
+        });
+        // Şemada tanımlı olmayan yerel tablolar ilişki kaydını engeller; kullanıcıya bildir.
         let missingTables = [];
         try {
           const schema = await getSchema(connection, body?.database || null, { offline: true });
           const known = new Set((schema.tables || []).map((t) => String(t.name).toUpperCase()));
           const missing = new Set();
           for (const r of found) {
-            if (!known.has(String(r.from).toUpperCase())) missing.add(r.from);
-            if (!known.has(String(r.to).toUpperCase())) missing.add(r.to);
+            if (!isExternal(r.from) && !known.has(String(r.from).toUpperCase())) missing.add(r.from);
+            if (!isExternal(r.to) && !known.has(String(r.to).toUpperCase())) missing.add(r.to);
           }
           missingTables = [...missing];
         } catch {

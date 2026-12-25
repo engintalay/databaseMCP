@@ -372,12 +372,25 @@ export function saveRelations(connectionName, relations, database = null) {
   }
 
   const saved = [];
+  const isExternal = (name) => String(name || '').includes('.');
   for (const input of relations) {
-    const rel = normalizeRelation(input);
-    if (!tables[rel.from] || !tables[rel.to]) {
+    let rel = normalizeRelation(input);
+    // Çapraz VT referansında yerel tablo `from` olmalı; gerekirse yönü çevir.
+    if (isExternal(rel.from) && !isExternal(rel.to)) {
+      const pairs = rel.pairs.map((p) => ({ from: p.to, to: p.from }));
+      rel = { ...rel, from: rel.to, to: rel.from, pairs, via: pairs[0].from, toVia: pairs[0].to };
+    }
+    if (isExternal(rel.from)) {
+      throw new Error(`Kaynak tablo yerel şemada olmalı (${schema}): ${rel.from}`);
+    }
+    if (!tables[rel.from]) {
       throw new Error(`Tablo şemada tanımlı değil (${schema}): ${rel.from} -> ${rel.to}`);
     }
-    if (isInactiveTable(rel.from, tables[rel.from]) || isInactiveTable(rel.to, tables[rel.to])) {
+    if (!isExternal(rel.to) && !tables[rel.to]) {
+      throw new Error(`Tablo şemada tanımlı değil (${schema}): ${rel.from} -> ${rel.to}`);
+    }
+    if (isInactiveTable(rel.from, tables[rel.from])
+      || (!isExternal(rel.to) && isInactiveTable(rel.to, tables[rel.to]))) {
       throw new Error(`Yedek/arşiv veya stale tablo ilişkisi kaydedilmez: ${rel.from} -> ${rel.to}`);
     }
     text = applyRelationToYaml(text, { ...rel, schema, connection: connectionName });
@@ -552,8 +565,14 @@ function parseFromTables(sql) {
     const r = /^\s*((?:\[[^\]]+\]|[A-Za-z_][\w$#]*)(?:\.(?:\[[^\]]+\]|[A-Za-z_][\w$#]*)?)*)(?:\s+(?:as\s+)?(\[[^\]]+\]|[A-Za-z_][\w$#]*))?/i.exec(part);
     if (!r) continue;
     const cleanSeg = (s) => String(s).replace(/^\[|\]$/g, '');
-    const segments = r[1].split('.').filter((s) => s.length > 0);
-    const table = cleanSeg(segments[segments.length - 1] || r[1]);
+    const rawName = r[1];
+    const segments = rawName.split('.').filter((s) => s.length > 0);
+    // Çapraz VT referansı (`VT..TABLO` veya `VT.Sahip.TABLO`) korunur;
+    // aynı VT içindeki `Sahip.TABLO` yalnızca tablo adına indirgenir.
+    const isCrossDb = rawName.includes('..') || segments.length >= 3;
+    const table = isCrossDb
+      ? rawName.split('.').map(cleanSeg).join('.')
+      : cleanSeg(segments[segments.length - 1] || rawName);
     let alias = r[2] ? cleanSeg(r[2]) : null;
     if (alias && SQL_KEYWORDS.has(alias.toLowerCase())) alias = null;
     aliases.set((alias || table).toUpperCase(), table);
@@ -638,18 +657,33 @@ export function findNewDetectedRelations({ connection, sql, database = null }) {
     }
   }
 
-  // Yalnızca aynı şemadaki aktif tablolar arasındaki ilişkiler kaydedilir.
-  const isActive = (name) => {
+  // Çapraz VT referansı (`VT..TABLO`) yerel şemada aranmaz; dış tablo sayılır.
+  const isExternal = (name) => String(name || '').includes('.');
+  const isActiveLocal = (name) => {
     const def = tables[name];
     return Boolean(def) && !isInactiveTable(name, def);
   };
 
-  return found.filter(
-    (r) => isActive(r.from) && isActive(r.to)
-      && !existing.has(
+  return found
+    .map((r) => {
+      // Yerel tablo `from` olacak şekilde yönlendir (dış tablo `to`).
+      if (isExternal(r.from) && !isExternal(r.to)) {
+        return {
+          from: r.to,
+          to: r.from,
+          pairs: r.pairs.map((p) => ({ from: p.to, to: p.from })),
+        };
+      }
+      return r;
+    })
+    .filter((r) => {
+      if (isExternal(r.from)) return false; // yerel tablo yok
+      if (!isActiveLocal(r.from)) return false;
+      if (!isExternal(r.to) && !isActiveLocal(r.to)) return false;
+      return !existing.has(
         `${r.from}|${r.to}|${pairsKey(relPairs(r))}`.toUpperCase(),
-      ),
-  );
+      );
+    });
 }
 
 /**

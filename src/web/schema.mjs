@@ -213,6 +213,7 @@ function deriveSchemaFromDbname(dbname) {
   if (/^EVDO_\d+$/.test(db)) return 'evdo_data';
   if (/^ARC_EVDO_\d+$/.test(db)) return 'arc_evdo';
   if (db === 'EHACIZ') return 'ehaciz';
+  if (db === 'SICIL') return 'sicil';
   return null;
 }
 
@@ -1183,8 +1184,9 @@ export async function getSchema(connectionName, database, opts = {}) {
   // varsa ilişki gösterilir; hedef tablo yoksa `targetMissing` ile işaretlenir
   // (ör. sözlük ilişkileri operasyonel EVDB'yi gösterir, arşiv VT'sinde hedef yok).
   const tableNames = new Set(tables.map((t) => t.name.toUpperCase()));
+  const isExternal = (name) => String(name || '').includes('.');
   const fromInDb = (r) => tableNames.has(r.from.toUpperCase());
-  const bothInDb = (r) => fromInDb(r) && tableNames.has(r.to.toUpperCase());
+  const bothInDb = (r) => fromInDb(r) && (isExternal(r.to) || tableNames.has(r.to.toUpperCase()));
   const relationsInDb = relations
     .filter(fromInDb)
     .map((r) => (bothInDb(r) ? r : { ...r, targetMissing: true }));
