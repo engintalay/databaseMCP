@@ -218,11 +218,20 @@ function deriveSchemaFromDbname(dbname) {
 
 /**
  * Bağlantının şema adını çözer:
- * schema-bindings.yaml → config.json `schema` → dbname türetme → unbound.
+ * seçili VT (database) türetme → schema-bindings.yaml → config.json `schema`
+ * → bağlantının dbname türetme → unbound.
  * @param {string} connectionName
+ * @param {string|null} [database] Seçili veritabanı (VT)
  * @returns {string} şema adı veya 'unbound'
  */
-export function resolveSchemaForConnection(connectionName) {
+export function resolveSchemaForConnection(connectionName, database = null) {
+  // Aynı bağlantı üzerinden farklı VT seçilebilir (ör. EVDB bağlantısıyla
+  // EHACIZ). Seçili VT bilinen bir şemaya karşılık geliyorsa o kullanılır.
+  if (database) {
+    const derivedDb = deriveSchemaFromDbname(database);
+    if (derivedDb) return derivedDb;
+  }
+
   const bindings = loadBindings().bindings || {};
   const bound = bindings[connectionName];
   if (bound?.schema && bound.schema !== 'unbound') return String(bound.schema);
@@ -239,9 +248,10 @@ export function resolveSchemaForConnection(connectionName) {
  * Bağlantı için şema dokümanını döndürür.
  * @param {string} connectionName
  * @param {object} conn config bağlantısı
+ * @param {string|null} [database] Seçili veritabanı (VT)
  */
-export function yamlForConnection(connectionName, conn) {
-  const schemaName = resolveSchemaForConnection(connectionName);
+export function yamlForConnection(connectionName, conn, database = null) {
+  const schemaName = resolveSchemaForConnection(connectionName, database);
   const env = conn?.environment || null;
   if (schemaName === 'unbound') {
     return { schema: 'unbound', env, db: null, doc: { tables: {} }, unbound: true };
@@ -870,7 +880,7 @@ export async function syncSchema(connectionName, database = null) {
   const raw = connections[connectionName];
   if (!raw) throw new Error(`Bağlantı bulunamadı: ${connectionName}`);
   const conn = resolveConnection(raw);
-  const schemaName = resolveSchemaForConnection(connectionName);
+  const schemaName = resolveSchemaForConnection(connectionName, database);
   if (schemaName === 'unbound') {
     throw new Error(`Bağlantı bir şemaya bağlı değil (unbound): ${connectionName}`);
   }
@@ -1089,7 +1099,7 @@ export async function getSchema(connectionName, database, opts = {}) {
   const cached = tableCache.get(cacheKey);
   if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.data;
 
-  const { schema: schemaName, env, db, doc, unbound } = yamlForConnection(connectionName, conn);
+  const { schema: schemaName, env, db, doc, unbound } = yamlForConnection(connectionName, conn, database);
   const allDocumented = db?.tables || {};
   const isExcluded = (name) => {
     if (isMetaKey(name)) return true;
@@ -1298,7 +1308,7 @@ export async function getTableDetail(connectionName, table, database) {
     ? await sybaseTableDetail(conn, table, dbName)
     : await pgTableDetail(conn, table);
 
-  const { db } = yamlForConnection(connectionName, conn);
+  const { db } = yamlForConnection(connectionName, conn, database);
   const def = db?.tables?.[table] || null;
 
   // Sözlükten gelen kolon açıklamalarını canlı kolon listesine iliştir.
