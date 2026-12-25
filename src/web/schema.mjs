@@ -794,13 +794,78 @@ async function pgAllColumns(conn) {
 }
 
 /**
- * Canlı metadata'yı şema YAML dosyasına yazar.
- * Elle girilen alanlar (description, note, primary_key, relationships,
- * business_keys, kolon desc/pk) korunur; canlıda olmayan tablolar
- * `status: stale` işaretlenir.
- * @param {string} connectionName
+ * Sybase: tüm tabloların birincil anahtar kolonlarını getirir (syncSchema için).
+ * PK constraint'inin işaret ettiği index adı `sysconstraints`'ten alınır,
+ * kolon listesi `sp_helpindex` çıktısından okunur.
+ * @returns {Promise<Map<string, string[]>>}
  */
-export async function syncSchema(connectionName) {
+async function sybasePrimaryKeys(conn, database) {
+  const db = await sybaseManager(conn, database);
+  const pkIdx = await db.query(
+    conn.id,
+    `SELECT o.name AS table_name, i.name AS index_name
+       FROM sysconstraints co
+       JOIN sysobjects o ON co.tableid = o.id
+       JOIN sysindexes i ON i.id = co.tableid AND i.indid = co.indexid
+      WHERE co.type = 'P'`,
+    0,
+  );
+  const indexByTable = new Map();
+  for (const row of pkIdx.rows) {
+    const t = String(row.table_name).trim();
+    const idx = String(row.index_name).trim();
+    if (t && idx && !indexByTable.has(t)) indexByTable.set(t, idx);
+  }
+  const map = new Map();
+  for (const [table, indexName] of indexByTable) {
+    try {
+      const h = await db.query(conn.id, `sp_helpindex ${sqlStr(table)}`, 0);
+      const row = h.rows.find((r) => String(r.index_name || '').trim() === indexName);
+      const keys = String(row?.index_keys || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (keys.length) map.set(table, keys);
+    } catch {
+      /* tek tablo hatası diğerlerini durdurmaz */
+    }
+  }
+  return map;
+}
+
+/**
+ * PostgreSQL: tüm tabloların birincil anahtar kolonlarını tek sorguda getirir.
+ * @returns {Promise<Map<string, string[]>>}
+ */
+async function pgPrimaryKeys(conn) {
+  const { withClient } = await import('../mcp/db/pg.mjs');
+  return withClient(conn, async (client) => {
+    const { rows } = await client.query(`
+      SELECT tc.table_name, kcu.column_name
+        FROM information_schema.table_constraints tc
+        JOIN information_schema.key_column_usage kcu
+          ON tc.constraint_name = kcu.constraint_name
+         AND tc.table_schema = kcu.table_schema
+       WHERE tc.constraint_type = 'PRIMARY KEY'
+         AND tc.table_schema NOT IN ('pg_catalog', 'information_schema')
+       ORDER BY tc.table_name, kcu.ordinal_position`);
+    const map = new Map();
+    for (const row of rows) {
+      if (!map.has(row.table_name)) map.set(row.table_name, []);
+      map.get(row.table_name).push(row.column_name);
+    }
+    return map;
+  });
+}
+
+/**
+ * Canlı metadata'yı şema YAML dosyasına yazar.
+ * Elle girilen alanlar (description, note, relationships, business_keys,
+ * kolon desc) korunur; canlıda olmayan tablolar `status: stale` işaretlenir.
+ * @param {string} connectionName
+ * @param {string|null} [database] Hedef VT (verilmezse bağlantının dbname'i)
+ */
+export async function syncSchema(connectionName, database = null) {
   const { connections } = loadConfig();
   const raw = connections[connectionName];
   if (!raw) throw new Error(`Bağlantı bulunamadı: ${connectionName}`);
@@ -812,7 +877,7 @@ export async function syncSchema(connectionName) {
 
   const rawDoc = readRawSchemaDoc(schemaName).doc || {};
   const existingTables = rawDoc.tables || {};
-  const dbName = conn.dbname || null;
+  const dbName = database || conn.dbname || null;
 
   const liveTables = conn.type === 'sybase'
     ? await sybaseTables(conn, dbName, {})
@@ -820,6 +885,9 @@ export async function syncSchema(connectionName) {
   const liveCols = conn.type === 'sybase'
     ? await sybaseAllColumns(conn, dbName)
     : await pgAllColumns(conn);
+  const livePks = conn.type === 'sybase'
+    ? await sybasePrimaryKeys(conn, dbName).catch(() => new Map())
+    : await pgPrimaryKeys(conn).catch(() => new Map());
 
   const tables = {};
   const liveNames = new Set();
@@ -828,6 +896,8 @@ export async function syncSchema(connectionName) {
     liveNames.add(name);
     const existing = existingTables[name] || {};
     const existingCols = existing.columns || {};
+    const pk = livePks.get(name) || [];
+    const pkSet = new Set(pk.map((c) => c.toUpperCase()));
     const columns = {};
     const seenCols = new Set();
     for (const lc of liveCols.get(name) || []) {
@@ -836,6 +906,7 @@ export async function syncSchema(connectionName) {
         ...prev,
         type: lc.type || prev.type,
         ...(lc.identity ? { identity: true } : {}),
+        ...(pkSet.has(lc.name.toUpperCase()) ? { pk: true } : {}),
       };
       seenCols.add(lc.name.toUpperCase());
     }
@@ -846,7 +917,15 @@ export async function syncSchema(connectionName) {
     const status = ['backup', 'archive'].includes(String(existing.status || '').toLowerCase())
       ? existing.status
       : 'active';
-    tables[name] = { ...existing, status, columns };
+    const liveType = t.type === 'view' ? 'view' : 'table';
+    const typeField = liveType === 'view' || existing.type ? { type: liveType } : {};
+    tables[name] = {
+      ...existing,
+      ...typeField,
+      status,
+      ...(pk.length ? { primary_key: pk } : {}),
+      columns,
+    };
   }
 
   let staleCount = 0;

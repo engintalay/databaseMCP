@@ -16,6 +16,7 @@
  *   GET  /api/table         -> tablo detayı (?connection=X&database=Y&table=Z)
  *   GET  /api/table-row-count -> tek tablonun yaklaşık satır sayısı (sp_spaceused / reltuples)
  *   POST /api/schema/refresh-> şema önbelleğini temizler
+ *   POST /api/schema/sync   -> canlı metadata'yı şema YAML'ına yazar
  *   POST /api/query         -> { connection, database, query } çalıştırır (debug)
  *   GET  /api/debug/last    -> son sorgunun ham JSON kaydı
  *   GET  /api/about         -> uygulama bilgisi (sürüm, GitHub)
@@ -889,6 +890,53 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req).catch(() => ({}));
       clearSchemaCache(body?.connection || null, body?.database || null);
       return sendJson(res, 200, { ok: true });
+    }
+
+    // Canlı DB metadata'sını (tablo/kolon/PK) şema YAML dosyasına yazar.
+    // connection verilmezse tüm bağlantılar senkronize edilir.
+    if (pathname === '/api/schema/sync' && req.method === 'POST') {
+      const body = await readBody(req).catch(() => ({}));
+      const connection = String(body?.connection || '').trim();
+      const database = body?.database ? String(body.database) : null;
+      const startedAt = Date.now();
+      try {
+        const names = connection
+          ? [connection]
+          : Object.keys(loadConfig().connections || {});
+        const results = [];
+        for (const name of names) {
+          try {
+            results.push(await syncSchema(name, database));
+          } catch (err) {
+            results.push({ connection: name, error: err?.message || String(err) });
+          }
+        }
+        const failed = results.filter((r) => r.error);
+        recordTrace({
+          kind: 'schema',
+          op: 'sync-schema',
+          connection: connection || null,
+          database,
+          durationMs: Date.now() - startedAt,
+          success: failed.length === 0,
+          meta: { count: results.length, failed: failed.length },
+        });
+        if (connection && failed.length) {
+          return sendJson(res, 500, { error: failed[0].error, results });
+        }
+        return sendJson(res, 200, { ok: failed.length === 0, results });
+      } catch (err) {
+        recordTrace({
+          kind: 'schema',
+          op: 'sync-schema',
+          connection: connection || null,
+          database,
+          durationMs: Date.now() - startedAt,
+          success: false,
+          error: err?.message || String(err),
+        });
+        return sendJson(res, 500, { error: err?.message || String(err) });
+      }
     }
 
     if (pathname === '/api/about' && req.method === 'GET') {

@@ -2301,6 +2301,30 @@
     loadSchema(false);
   });
   $('btn-refresh').addEventListener('click', () => loadSchema(true));
+  $('btn-sync-schema').addEventListener('click', async () => {
+    const connection = connSel.value;
+    if (!connection) return;
+    const btn = $('btn-sync-schema');
+    btn.disabled = true;
+    setStatus('Şema canlıdan güncelleniyor…', '');
+    try {
+      const r = await postJson('/api/schema/sync', {
+        connection,
+        database: state.database || dbSel.value || null,
+      });
+      const res = r.results?.[0] || {};
+      setStatus(
+        `Şema güncellendi: ${res.tables ?? '?'} tablo, ${res.stale ?? 0} stale` +
+        (res.updatedAt ? ` (${res.updatedAt})` : ''),
+        'ok',
+      );
+      await loadSchema(true);
+    } catch (err) {
+      setStatus('Şema güncellenemedi: ' + (err.message || err), 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  });
   searchEl.addEventListener('input', () => {
     state.filter = searchEl.value;
     renderSidebar();
