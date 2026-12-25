@@ -781,12 +781,13 @@
         : [{ from: r.via, to: r.toVia || r.via }];
       await postJson('/api/relations', {
         connection: connSel.value,
+        database: state.database || dbSel.value || null,
         from: r.from,
         to: r.to,
         pairs,
         confidence: 'high',
         source: 'verified',
-        note: r.source === 'inferred' ? null : (r.note || null),
+        note: r.note || null,
       });
       await reloadSchemaKeepSelection();
     } catch (err) {
@@ -799,6 +800,7 @@
     try {
       await postJson('/api/relations/delete', {
         connection: connSel.value,
+        database: state.database || dbSel.value || null,
         from: r.from,
         to: r.to,
         pairs: r.pairs || [{ from: r.via, to: r.toVia || r.via }],
@@ -1013,6 +1015,7 @@
         if (!pairs.length) throw new Error('En az bir kaynak kolon seçin.');
         const payload = {
           connection: connSel.value,
+          database: state.database || dbSel.value || null,
           from: from.value.trim(),
           to: to.value.trim(),
           pairs,
@@ -1021,7 +1024,12 @@
           note: note.value.trim() || null,
         };
         if (original) {
-          await postJson('/api/relations/update', { connection: connSel.value, original, relation: payload });
+          await postJson('/api/relations/update', {
+            connection: connSel.value,
+            database: state.database || dbSel.value || null,
+            original,
+            relation: payload,
+          });
           state.editingRelation = null;
         } else {
           await postJson('/api/relations', payload);
@@ -1121,7 +1129,7 @@
       if (tag) card.appendChild(el('span', 'tag verified', tag));
     };
 
-    addBtn.addEventListener('click', async () => {
+    const doAdd = async (silent = false) => {
       const from = fromIn.value.trim();
       const to = toIn.value.trim();
       const pairs = pairInputs
@@ -1138,6 +1146,7 @@
         const resolve = (v, dflt) => (typeof v === 'function' ? v() : (v || dflt));
         await postJson('/api/relations', {
           connection: connSel.value,
+          database: state.database || dbSel.value || null,
           from,
           to,
           pairs,
@@ -1148,13 +1157,15 @@
         card.classList.add('done');
         lockCard('eklendi');
         setStatusText('', '');
-        if (opts.onAdded) opts.onAdded({ from, to, pairs });
+        if (!silent && opts.onAdded) opts.onAdded({ from, to, pairs });
       } catch (err) {
         addBtn.disabled = false;
         skipBtn.disabled = false;
         setStatusText(err.message || String(err), 'err');
       }
-    });
+    };
+    card._add = doAdd;
+    addBtn.addEventListener('click', () => doAdd(false));
 
     skipBtn.addEventListener('click', () => {
       card.classList.add('skipped');
@@ -1173,9 +1184,10 @@
     wrap.appendChild(el('div', 'hint',
       'SQL çalıştırılmaz; yalnızca FROM bölümündeki tablolar ve ' +
       '"alias.kolon = alias.kolon" eşitlikleri (JOIN ... ON veya WHERE) ayrıştırılır. ' +
+      'Birden çok sorgu `GO` satırıyla ayrılabilir; hepsi tek seferde taranır. ' +
       'Aynı iki tablo arasındaki çoklu eşitlikler tek ilişkide (pairs) toplanır. ' +
-      'Toplu kayıt yapılmaz; her ilişki düzenlenebilir taslak olarak sunulur ve ' +
-      '"Ekle" ile tek tek schema.yaml\'a yazılır; doğrulanmış kayıtlar ezilmez.'));
+      'Her ilişki düzenlenebilir taslak olarak sunulur; "Ekle" ya da "Tümünü Ekle" ile ' +
+      'schema.yaml\'a yazılır; doğrulanmış kayıtlar ezilmez.'));
 
     const ta = document.createElement('textarea');
     ta.className = 'scan-sql';
@@ -1225,6 +1237,7 @@
       results.appendChild(el('div', 'section-label',
         `Bulunan ilişkiler — ${found.length} (her biri düzenlenip tek tek eklenir)`));
       const list = el('div', 'rel-list');
+      const draftCards = [];
       for (const r of found) {
         if (relationIsKnown(r)) {
           const item = el('div', 'rel');
@@ -1235,15 +1248,33 @@
           item.appendChild(el('span', 'tag verified', 'mevcut'));
           list.appendChild(item);
         } else {
-          list.appendChild(relationDraftCard(r, {
+          const card = relationDraftCard(r, {
             confidence: () => conf.value,
             source: () => src.value,
             note: 'SQL sorgusundan tarandı.',
             onAdded: () => reloadSchemaKeepSelection(),
-          }));
+          });
+          draftCards.push(card);
+          list.appendChild(card);
         }
       }
       results.appendChild(list);
+      if (draftCards.length > 1) {
+        const addAllBtn = el('button', 'primary', `Tümünü Ekle (${draftCards.length})`);
+        addAllBtn.addEventListener('click', async () => {
+          addAllBtn.disabled = true;
+          addAllBtn.textContent = 'Ekleniyor…';
+          let added = 0;
+          for (const card of draftCards) {
+            if (card.classList.contains('done') || card.classList.contains('skipped')) continue;
+            await card._add(true);
+            if (card.classList.contains('done')) added++;
+          }
+          addAllBtn.textContent = `${added} ilişki eklendi`;
+          if (added) await reloadSchemaKeepSelection();
+        });
+        results.appendChild(addAllBtn);
+      }
     }
 
     async function run() {
@@ -1259,13 +1290,18 @@
       try {
         const r = await postJson('/api/relations/scan', {
           connection: connSel.value,
+          database: state.database || dbSel.value || null,
           query: q,
         });
         state.scanResult = r;
         const found = r.found || [];
-        status.className = 'form-status ok';
+        const missing = r.missingTables || [];
+        status.className = 'form-status ' + (missing.length ? 'err' : 'ok');
         status.textContent = found.length
-          ? `${found.length} ilişki bulundu; aşağıdan her birini düzenleyip tek tek ekleyin.`
+          ? `${found.length} ilişki bulundu; aşağıdan her birini düzenleyip tek tek ekleyin.` +
+            (missing.length
+              ? ` Şemada olmayan tablolar: ${missing.join(', ')} — önce "Şemayı Güncelle" yapın.`
+              : '')
           : (r.message || 'İlişki bulunamadı.');
         showResults(found);
       } catch (err) {
@@ -1294,8 +1330,15 @@
 
   async function loadGenDetail(table) {
     if (state.genDetails[table]) return state.genDetails[table];
-    const qs = new URLSearchParams({ connection: connSel.value, table });
-    const database = state.database || dbSel.value || null;
+    const qs = new URLSearchParams({ connection: connSel.value });
+    let database = state.database || dbSel.value || null;
+    let tbl = table;
+    if (String(table).includes('..')) {
+      const [vt, t] = String(table).split('..');
+      database = vt;
+      tbl = t;
+    }
+    qs.set('table', tbl);
     if (database) qs.set('database', database);
     const res = await fetch(`/api/table?${qs}`);
     const data = await res.json();
@@ -1403,6 +1446,23 @@
 
     pickPanel.appendChild(filterEl);
     pickPanel.appendChild(pickRow);
+
+    // Başka VT'den tablo ekleme (VT..TABLO biçimi).
+    const extRow = el('div', 'gen-crit');
+    const extInput = el('input');
+    extInput.type = 'text';
+    extInput.placeholder = 'Başka VT\'den tablo: VT..TABLO (ör. SICIL..KIMLIK)';
+    extInput.setAttribute('aria-label', 'Başka VT tablosu');
+    const extAddBtn = el('button', 'mini', 'Ekle');
+    extAddBtn.addEventListener('click', () => {
+      const v = extInput.value.trim();
+      if (!v) return;
+      addGenTable(v);
+    });
+    extRow.appendChild(extInput);
+    extRow.appendChild(extAddBtn);
+    pickPanel.appendChild(extRow);
+
     pickPanel.appendChild(chips);
     wrap.appendChild(pickPanel);
 
@@ -1849,9 +1909,14 @@
     const verified = (s?.relations || []).filter(
       (r) => r.from.toUpperCase() === name || r.to.toUpperCase() === name,
     );
-    const preds = (s?.predictions || []).filter(
+    const allPreds = (s?.predictions || []).filter(
       (r) => r.from.toUpperCase() === name || r.to.toUpperCase() === name,
     );
+    // Tahminleri skora göre sırala; grafikte en iyi MAX_PREDS tanesi çizilir.
+    const MAX_PREDS = 8;
+    const sortedPreds = [...allPreds].sort((a, b) => (b.score || 0) - (a.score || 0));
+    const preds = sortedPreds.slice(0, MAX_PREDS);
+    const hiddenPredCount = sortedPreds.length - preds.length;
 
     const wrap = el('div', 'graph-wrap');
     const legend = el('div', 'graph-legend');
@@ -1867,6 +1932,9 @@
     legend.appendChild(l1);
     legend.appendChild(l2);
     legend.appendChild(l3);
+    const resetBtn = el('button', 'mini', 'Sıfırla');
+    resetBtn.title = 'Yakınlaştırmayı sıfırla';
+    legend.appendChild(resetBtn);
     wrap.appendChild(legend);
 
     const W = 1000, H = 560, cx = W / 2, cy = H / 2;
@@ -1898,15 +1966,27 @@
       positions.set(n.name.toUpperCase(), { x: cx + R * Math.cos(a), y: cy + R * Math.sin(a) });
     });
 
+    const edgeGroups = [];
+    const nodeGroups = new Map();
+
     const drawEdge = (from, to, pred, label) => {
       const p1 = positions.get(from.toUpperCase());
       const p2 = positions.get(to.toUpperCase());
       if (!p1 || !p2) return;
+      const g = document.createElementNS(ns, 'g');
+      g.setAttribute('class', 'edge-group');
+      g.dataset.a = from.toUpperCase();
+      g.dataset.b = to.toUpperCase();
       const line = document.createElementNS(ns, 'line');
       line.setAttribute('x1', p1.x); line.setAttribute('y1', p1.y);
       line.setAttribute('x2', p2.x); line.setAttribute('y2', p2.y);
       line.setAttribute('class', 'edge' + (pred ? ' pred' : ''));
-      svg.appendChild(line);
+      if (label) {
+        const title = document.createElementNS(ns, 'title');
+        title.textContent = label;
+        line.appendChild(title);
+      }
+      g.appendChild(line);
       if (label) {
         const t = document.createElementNS(ns, 'text');
         t.setAttribute('x', (p1.x + p2.x) / 2);
@@ -1914,8 +1994,10 @@
         t.setAttribute('text-anchor', 'middle');
         t.setAttribute('class', 'edge-label');
         t.textContent = label;
-        svg.appendChild(t);
+        g.appendChild(t);
       }
+      svg.appendChild(g);
+      edgeGroups.push(g);
     };
 
     const edgeLabel = (r) => {
@@ -1931,9 +2013,30 @@
     for (const r of verified) drawEdge(r.from, r.to, false, edgeLabel(r));
     for (const r of preds) drawEdge(r.from, r.to, true, edgeLabel(r));
 
+    const highlight = (node) => {
+      const linked = new Set([node]);
+      for (const g of edgeGroups) {
+        const hit = g.dataset.a === node || g.dataset.b === node;
+        g.classList.toggle('highlight', hit);
+        g.classList.toggle('dim', !hit);
+        if (hit) {
+          linked.add(g.dataset.a);
+          linked.add(g.dataset.b);
+        }
+      }
+      for (const [n, g] of nodeGroups) {
+        g.classList.toggle('dim', !linked.has(n));
+      }
+    };
+    const clearHighlight = () => {
+      for (const g of edgeGroups) g.classList.remove('highlight', 'dim');
+      for (const g of nodeGroups.values()) g.classList.remove('dim');
+    };
+
     const drawNode = (label, x, y, center, pred, missing) => {
       const g = document.createElementNS(ns, 'g');
       g.setAttribute('class', 'node' + (center ? ' center' : '') + (pred ? ' pred' : '') + (missing ? ' missing' : ''));
+      g.dataset.node = label.toUpperCase();
       const w = Math.max(90, label.length * 7 + 20);
       const rect = document.createElementNS(ns, 'rect');
       rect.setAttribute('x', x - w / 2); rect.setAttribute('y', y - 14);
@@ -1949,7 +2052,10 @@
         g.style.cursor = 'pointer';
         g.addEventListener('click', () => selectTable(label));
       }
+      g.addEventListener('mouseenter', () => highlight(label.toUpperCase()));
+      g.addEventListener('mouseleave', clearHighlight);
       svg.appendChild(g);
+      nodeGroups.set(label.toUpperCase(), g);
     };
 
     drawNode(name, cx, cy, true, false, false);
@@ -1957,6 +2063,73 @@
       const p = positions.get(n.name.toUpperCase());
       drawNode(n.name, p.x, p.y, false, n.pred, n.missing);
     }
+
+    // Gizlenen tahminler için özet düğüm (tıklayınca İlişkiler sekmesi).
+    if (hiddenPredCount > 0) {
+      const label = `+${hiddenPredCount} tahmin daha`;
+      const g = document.createElementNS(ns, 'g');
+      g.setAttribute('class', 'node pred more');
+      const w = Math.max(110, label.length * 7 + 20);
+      const x = cx, y = H - 26;
+      const rect = document.createElementNS(ns, 'rect');
+      rect.setAttribute('x', x - w / 2); rect.setAttribute('y', y - 14);
+      rect.setAttribute('width', w); rect.setAttribute('height', 28);
+      rect.setAttribute('rx', 7);
+      g.appendChild(rect);
+      const t = document.createElementNS(ns, 'text');
+      t.setAttribute('x', x); t.setAttribute('y', y + 4);
+      t.setAttribute('text-anchor', 'middle');
+      t.textContent = label;
+      g.appendChild(t);
+      g.style.cursor = 'pointer';
+      g.addEventListener('click', () => setTab('relations'));
+      svg.appendChild(g);
+    }
+
+    // Zoom (tekerlek) + pan (sürükle) — viewBox manipülasyonu.
+    let vb = { x: 0, y: 0, w: W, h: H };
+    const applyVb = () => svg.setAttribute('viewBox', `${vb.x} ${vb.y} ${vb.w} ${vb.h}`);
+    svg.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const k = e.deltaY > 0 ? 1.15 : 1 / 1.15;
+      const mx = vb.x + ((e.clientX - rect.left) / rect.width) * vb.w;
+      const my = vb.y + ((e.clientY - rect.top) / rect.height) * vb.h;
+      const nw = Math.min(W * 4, Math.max(W / 4, vb.w * k));
+      const nh = nw * (H / W);
+      vb.x = mx - ((mx - vb.x) * (nw / vb.w));
+      vb.y = my - ((my - vb.y) * (nh / vb.h));
+      vb.w = nw; vb.h = nh;
+      applyVb();
+    }, { passive: false });
+
+    let drag = null;
+    const onMove = (e) => {
+      if (!drag) return;
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      vb.x = drag.vb.x - ((e.clientX - drag.x) / rect.width) * drag.vb.w;
+      vb.y = drag.vb.y - ((e.clientY - drag.y) / rect.height) * drag.vb.h;
+      applyVb();
+    };
+    const onUp = () => {
+      drag = null;
+      svg.classList.remove('dragging');
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    svg.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      drag = { x: e.clientX, y: e.clientY, vb: { ...vb } };
+      svg.classList.add('dragging');
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    });
+    resetBtn.addEventListener('click', () => {
+      vb = { x: 0, y: 0, w: W, h: H };
+      applyVb();
+    });
 
     wrap.appendChild(svg);
     if (!neighbors.length) {
@@ -2301,6 +2474,30 @@
     loadSchema(false);
   });
   $('btn-refresh').addEventListener('click', () => loadSchema(true));
+  $('btn-sync-schema').addEventListener('click', async () => {
+    const connection = connSel.value;
+    if (!connection) return;
+    const btn = $('btn-sync-schema');
+    btn.disabled = true;
+    setStatus('Şema canlıdan güncelleniyor…', '');
+    try {
+      const r = await postJson('/api/schema/sync', {
+        connection,
+        database: state.database || dbSel.value || null,
+      });
+      const res = r.results?.[0] || {};
+      setStatus(
+        `Şema güncellendi: ${res.tables ?? '?'} tablo, ${res.stale ?? 0} stale` +
+        (res.updatedAt ? ` (${res.updatedAt})` : ''),
+        'ok',
+      );
+      await loadSchema(true);
+    } catch (err) {
+      setStatus('Şema güncellenemedi: ' + (err.message || err), 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  });
   searchEl.addEventListener('input', () => {
     state.filter = searchEl.value;
     renderSidebar();

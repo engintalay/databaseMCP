@@ -55,42 +55,119 @@ function auditLog(entry) {
 
 const SERVER_INFO = { name: 'databaseMCP', version: '1.0.0' };
 
-// ---- Global şema tanımı (schema.yaml) --------------------------------------
+// ---- Şema tanımları (schemas/*.yaml) ---------------------------------------
 //
-// ~/.config/databaseMCP/schema.yaml — insanın okuyabileceği, makinenin
-// sorgu kurarken bağlam olarak kullanabileceği global şema. Foreign key
-// olmadığı için ilişkiler `confidence` (high/medium/low) ile işaretlidir.
-// Dosya mevcut değilse sunucu yine de başlar (şema opsiyoneldir).
+// ~/.config/databaseMCP/schemas/<schema>.yaml — insanın okuyabileceği,
+// makinenin sorgu kurarken bağlam olarak kullanabileceği şema dosyaları.
+// Foreign key olmadığı için ilişkiler `confidence` (high/medium/low) ile
+// işaretlidir. Dosya yoksa sunucu yine de başlar (şema opsiyoneldir).
 
-/**
- * Global şema dosyasını yükler. Yoksa null döndürür ve uyarır.
- * @returns {object|null}
- */
-function loadSchema() {
-  const schemaPath = path.join(config.globalConfigPath(), '..', 'schema.yaml');
-  if (!fs.existsSync(schemaPath)) {
-    console.warn(`[server] schema.yaml bulunamadı: ${schemaPath} (şemanın bağlamı kullanılmayacak)`);
-    return null;
-  }
-  try {
-    const doc = yaml.load(fs.readFileSync(schemaPath, 'utf8'));
-    console.log(`[server] schema.yaml yüklendi: ${Object.keys((doc && doc.databases) || {}).join(', ') || '(veritabanı yok)'}`);
-    return doc;
-  } catch (e) {
-    console.warn(`[server] schema.yaml okunamadı: ${e.message}`);
-    return null;
-  }
+/** Meta anahtar mı? (`_NOT`, `_...`) */
+function isMetaKey(key) {
+  return String(key || '').startsWith('_');
 }
 
-const schema = loadSchema();
+/** Tablo yedek mi? `status: backup|archive` veya tarih ekli ad. */
+function isBackupTable(name, def) {
+  const status = String(def?.status || '').toLowerCase();
+  if (status === 'active') return false;
+  if (status === 'backup' || status === 'archive') return true;
+  return /_\d{4}(\d{2})?(\d{2})?$/.test(String(name || ''));
+}
+
+/** İki ilişki listesini tekilleştirerek birleştirir (çocuk kazanır). */
+function mergeRelationships(baseRels, childRels) {
+  const out = [];
+  const seen = new Set();
+  const keyOf = (r) => {
+    if (!r || !r.to) return null;
+    const pairs = Array.isArray(r.pairs) && r.pairs.length
+      ? r.pairs.map((p) => `${p?.from || ''}>${p?.to || ''}`).join(',')
+      : `${r.via || ''}>${r.toVia || r.via || ''}`;
+    return `${String(r.to).toUpperCase()}|${pairs}`;
+  };
+  for (const r of [...(childRels || []), ...(baseRels || [])]) {
+    const k = keyOf(r);
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    out.push(r);
+  }
+  return out;
+}
+
+/** Taban ve çocuk şema dokümanlarını birleştirir. */
+function mergeSchemaDocs(baseDoc, childDoc) {
+  const baseTables = baseDoc?.tables || {};
+  const childTables = childDoc?.tables || {};
+  const tables = {};
+  for (const name of new Set([...Object.keys(baseTables), ...Object.keys(childTables)])) {
+    if (isMetaKey(name)) continue;
+    const b = baseTables[name];
+    const c = childTables[name];
+    if (b && c) {
+      tables[name] = {
+        ...b,
+        ...c,
+        relationships: mergeRelationships(b.relationships, c.relationships),
+      };
+    } else {
+      tables[name] = c || b;
+    }
+  }
+  return { ...(baseDoc || {}), ...(childDoc || {}), tables };
+}
 
 /**
- * Belirli bir ortamın (test|prod) tablo tanımlarını döndürür.
- * @param {string} env
+ * Tüm şema dosyalarını (`schemas/*.yaml`) yükler. `extends` birleştirmesi
+ * uygulanır. Dizin yoksa boş harita döndürür.
+ * @returns {Record<string, object>}
  */
-function schemaTables(env) {
-  if (!schema || !schema.databases) return {};
-  return (schema.databases[env] && schema.databases[env].tables) || {};
+function loadSchema() {
+  const schemasDir = path.join(config.globalConfigPath(), '..', 'schemas');
+  if (!fs.existsSync(schemasDir)) {
+    console.warn(`[server] schemas dizini bulunamadı: ${schemasDir} (şemanın bağlamı kullanılmayacak)`);
+    return {};
+  }
+  const raw = {};
+  for (const file of fs.readdirSync(schemasDir)) {
+    if (!file.endsWith('.yaml')) continue;
+    const name = file.slice(0, -'.yaml'.length);
+    try {
+      raw[name] = yaml.load(fs.readFileSync(path.join(schemasDir, file), 'utf8')) || {};
+    } catch (e) {
+      console.warn(`[server] ${file} okunamadı: ${e.message}`);
+    }
+  }
+  const resolved = {};
+  const resolve = (name, stack = new Set()) => {
+    if (resolved[name]) return resolved[name];
+    const doc = raw[name];
+    if (!doc) return { tables: {} };
+    if (stack.has(name)) return doc;
+    stack.add(name);
+    let out = doc;
+    if (doc.extends) {
+      const base = resolve(String(doc.extends), stack);
+      out = mergeSchemaDocs(base, doc);
+    }
+    resolved[name] = out;
+    return out;
+  };
+  for (const name of Object.keys(raw)) resolve(name);
+  const names = Object.keys(resolved).filter((n) => !isMetaKey(n));
+  console.log(`[server] şemalar yüklendi: ${names.join(', ') || '(yok)'}`);
+  return resolved;
+}
+
+const schemas = loadSchema();
+
+/**
+ * Belirli bir şemanın tablo tanımlarını döndürür.
+ * @param {string} schemaName
+ */
+function schemaTables(schemaName) {
+  const doc = schemas[schemaName];
+  return (doc && doc.tables) || {};
 }
 
 // ---- Bağlantı yönetimi -----------------------------------------------------
@@ -226,27 +303,29 @@ function queryResultText(connection, environment, result) {
 }
 
 /**
- * Global şemadan bir ortamın (test|prod) tablo tanımlarını okunabilir metne
- * çevirir. İlişkiler (confidence + source) dahil.
- * @param {string} env
+ * Bir şemanın tablo tanımlarını okunabilir metne çevirir.
+ * İlişkiler (confidence + source) dahil; yedek tablolar varsayılan gizli.
+ * @param {string} schemaName
+ * @param {boolean} [includeBackups]
  */
-function schemaText(env) {
-  if (!schema) {
-    return 'Global şema (schema.yaml) yüklenmedi.';
-  }
-  const db = schema.databases[env];
+function schemaText(schemaName, includeBackups = false) {
+  const db = schemas[schemaName];
   if (!db) {
-    return `"${env}" ortamı şemada tanımlı değil. Mevcut ortamlar: ` +
-      Object.keys(schema.databases).join(', ');
+    return `"${schemaName}" şeması tanımlı değil. Mevcut şemalar: ` +
+      Object.keys(schemas).filter((n) => !isMetaKey(n)).join(', ');
   }
   const tables = db.tables || {};
   const lines = [];
-  lines.push(`Şema ortamı: ${env}  (bağlantı: ${db.connection || '?'})`);
-  lines.push(`Açıklama: ${String(db.description || '').replace(/\s+/g, ' ').trim()}`);
+  lines.push(`Şema: ${schemaName}`);
+  if (db.description) lines.push(`Açıklama: ${String(db.description).replace(/\s+/g, ' ').trim()}`);
   lines.push('');
 
-  // _NOT gibi meta anahtarları atla
-  const tableNames = Object.keys(tables).filter((k) => k !== '_NOT');
+  // _NOT gibi meta anahtarları ve (istenmedikçe) yedek tabloları atla
+  const tableNames = Object.keys(tables).filter((k) => {
+    if (isMetaKey(k)) return false;
+    if (!includeBackups && isBackupTable(k, tables[k])) return false;
+    return true;
+  });
   for (const name of tableNames) {
     const t = tables[name];
     lines.push(`### ${name}`);
@@ -269,11 +348,11 @@ function schemaText(env) {
     lines.push('');
   }
 
-  // Meta: ortak tanımlalar
-  if (schema.business_keys) {
+  // Meta: ortak tanımlar
+  if (db.business_keys) {
     lines.push('--- Ortak İş Anahtarları ---');
-    for (const [k, v] of Object.entries(schema.business_keys)) {
-      lines.push(`• ${k} (${v.tip})  ->  ${v.birlestirdigi_tabolar.join(', ')}`);
+    for (const [k, v] of Object.entries(db.business_keys)) {
+      lines.push(`• ${k} (${v.tip})  ->  ${(v.birlestirdigi_tabolar || []).join(', ')}`);
     }
     lines.push('');
   }
@@ -337,22 +416,29 @@ server.registerTool(
   'describe_schema',
   {
     title: 'Şema Tanımı',
-    description: 'Global şema (schema.yaml) tanımı. Bir ortamın (test|prod) tablolarını, sütunlarını ve business-key/ilişki notlarını okunabilir metne çevirir. Sorgu kurarken bağlam olarak kullanın.',
+    description: 'Şema tanımı (schemas/*.yaml). Bir şemanın tablolarını, sütunlarını ve business-key/ilişki notlarını okunabilir metne çevirir. Sorgu kurarken bağlam olarak kullanın.',
     inputSchema: z.object({
-      environment: z.enum(['test', 'prod']).optional().describe('Tanımlanacak ortam (verilen yoksa tüm ortam listesi)'),
+      schema: z.string().optional().describe('Tanımlanacak şema adı (örn. evdb, evdo_data, arc_evdo, ehaciz)'),
+      environment: z.enum(['test', 'prod']).optional().describe('Geriye dönük uyum için kabul edilir; şema verilmezse şema listesi döner'),
+      includeBackups: z.boolean().optional().describe('Yedek tabloları da listele (varsayılan: hayır)'),
     }),
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
-  async ({ environment }) => {
-    if (!schema) {
-      return ok('Global şema (schema.yaml) tanımlı değil.');
+  async ({ schema: schemaName, environment, includeBackups }) => {
+    const names = Object.keys(schemas).filter((n) => !isMetaKey(n));
+    if (!names.length) {
+      return ok('Şema tanımlı değil (schemas/*.yaml bulunamadı).');
     }
-    if (!environment) {
-      const envs = Object.keys(schema.databases || {});
-      return ok(`Global şema. Mevcut ortamlar: ${envs.join(', ') || '(yok)'}. ` +
-        `Kullanım: environment = test | prod.`);
+    if (!schemaName) {
+      // Geriye dönük uyum: eski `environment` çağrıları birleşik evdb şemasına yönlenir.
+      if (environment && schemas.evdb) {
+        return ok(schemaText('evdb', Boolean(includeBackups)));
+      }
+      const envNote = environment ? ` (environment=${environment} artık şema seçmez; schema kullanın)` : '';
+      return ok(`Mevcut şemalar: ${names.join(', ')}.${envNote} ` +
+        `Kullanım: schema = ${names.join(' | ')}.`);
     }
-    return ok(schemaText(environment));
+    return ok(schemaText(schemaName, Boolean(includeBackups)));
   }
 );
 

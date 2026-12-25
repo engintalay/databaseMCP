@@ -231,7 +231,13 @@
   svg.graph .node.missing text { fill: #c9a882; }
   svg.graph .edge { stroke: var(--accent); stroke-width: 1.6; fill: none; }
   svg.graph .edge.pred { stroke: #8f86b8; stroke-dasharray: 5 4; stroke-width: 1.2; opacity: .7; }
-  svg.graph .edge-label { fill: var(--muted); font-family: var(--mono); font-size: 9.5px; }
+  svg.graph .edge-label { fill: var(--muted); font-family: var(--mono); font-size: 9.5px; opacity: 0; transition: opacity .12s; pointer-events: none; }
+  svg.graph .edge-group:hover .edge-label { opacity: 1; }
+  svg.graph .edge-group.highlight .edge { stroke-width: 2.6; opacity: 1; }
+  svg.graph .edge-group.dim { opacity: .12; }
+  svg.graph .node.dim { opacity: .25; }
+  svg.graph { cursor: grab; touch-action: none; }
+  svg.graph.dragging { cursor: grabbing; }
 
   .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: none; align-items: center; justify-content: center; padding: 24px; z-index: 50; }
   .modal-backdrop.open { display: flex; }
@@ -286,6 +292,7 @@
   </select>
   <span class="db-chip" id="db-chip" title="Sorguların çalıştığı veritabanı">VT: —</span>
   <button id="btn-refresh" title="Şema önbelleğini temizleyip yeniden yükle">Yenile</button>
+  <button id="btn-sync-schema" title="Canlı veritabanından tüm tablo/kolon/anahtar bilgilerini şema dosyasına kaydet">Şemayı Güncelle</button>
   <span class="status"><span class="dot" id="status-dot"></span><span id="status-text">Hazır</span></span>
   <div class="spacer"></div>
   <button id="btn-connections" title="Veritabanı erişimlerini yönet">Erişimler</button>

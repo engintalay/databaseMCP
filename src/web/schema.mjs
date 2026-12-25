@@ -40,61 +40,312 @@ const detailCache = new Map();
 /** `${conn.id}::${database}` -> SybaseManager (her VT için ayrı havuz) */
 const managerCache = new Map();
 
-/** schema.yaml yolu (global). */
-export function schemaYamlPath() {
-  return path.join(os.homedir(), '.config', 'databaseMCP', 'schema.yaml');
+/** Global config dizini. */
+function configDir() {
+  const base = process.env.XDG_CONFIG_HOME
+    ? process.env.XDG_CONFIG_HOME
+    : path.join(os.homedir(), '.config');
+  return path.join(base, 'databaseMCP');
 }
 
-let yamlCache = { mtimeMs: 0, data: null };
+/** Şema dosyaları dizini. */
+function schemasDir() {
+  return path.join(configDir(), 'schemas');
+}
 
-/**
- * schema.yaml'ı okur (mtime değişmedikçe önbellekten).
- * Dosya yoksa boş yapı döndürür.
- * @returns {{version?:number, common_primary_key?:string[], business_keys?:object, databases?:object}}
- */
-export function loadSchemaYaml() {
-  const p = schemaYamlPath();
+/** Şema dosyası yolu: schemas/<schema>.yaml. */
+export function schemaYamlPath(schemaName) {
+  return path.join(schemasDir(), `${schemaName}.yaml`);
+}
+
+/** Bağlantı → şema eşleme dosyası. */
+function bindingsPath() {
+  return path.join(configDir(), 'schema-bindings.yaml');
+}
+
+/** Çapraz join izin dosyası. */
+function crossJoinsPath() {
+  return path.join(configDir(), 'schema-cross-joins.yaml');
+}
+
+/** Dosya başına ham YAML önbelleği: schemaName -> { mtimeMs, data } */
+const yamlCache = new Map();
+/** schema-bindings.yaml önbelleği. */
+let bindingsCache = { mtimeMs: 0, data: null };
+/** schema-cross-joins.yaml önbelleği. */
+let crossJoinsCache = { mtimeMs: 0, data: null };
+
+/** Meta anahtar mı? (`_NOT`, `_...`) */
+function isMetaKey(key) {
+  return String(key || '').startsWith('_');
+}
+
+/** İki ilişki listesini tekilleştirerek birleştirir (çocuk kazanır). */
+function mergeRelationships(baseRels, childRels) {
+  const out = [];
+  const seen = new Set();
+  const keyOf = (r) => {
+    if (!r || !r.to) return null;
+    const pairs = relPairs(r);
+    return `${String(r.to).toUpperCase()}|${pairsKey(pairs)}`;
+  };
+  for (const r of [...(childRels || []), ...(baseRels || [])]) {
+    const k = keyOf(r);
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    out.push(r);
+  }
+  return out;
+}
+
+/** Taban ve çocuk şema dokümanlarını birleştirir. */
+function mergeSchemaDocs(baseDoc, childDoc) {
+  const baseTables = baseDoc?.tables || {};
+  const childTables = childDoc?.tables || {};
+  const tables = {};
+  for (const name of new Set([...Object.keys(baseTables), ...Object.keys(childTables)])) {
+    if (isMetaKey(name)) continue;
+    const b = baseTables[name];
+    const c = childTables[name];
+    if (b && c) {
+      tables[name] = {
+        ...b,
+        ...c,
+        relationships: mergeRelationships(b.relationships, c.relationships),
+      };
+    } else {
+      tables[name] = c || b;
+    }
+  }
+  return {
+    ...(baseDoc || {}),
+    ...(childDoc || {}),
+    tables,
+  };
+}
+
+/** Ham şema dosyasını okur (extends birleştirmeden). */
+function readRawSchemaDoc(schemaName) {
+  const p = schemaYamlPath(schemaName);
   let st;
   try {
     st = fs.statSync(p);
   } catch {
-    return { databases: {} };
+    return { doc: null, mtimeMs: 0 };
   }
-  if (yamlCache.data && yamlCache.mtimeMs === st.mtimeMs) return yamlCache.data;
-
+  const cached = yamlCache.get(schemaName);
+  if (cached && cached.mtimeMs === st.mtimeMs) return { doc: cached.data, mtimeMs: st.mtimeMs };
   try {
     const data = yaml.load(fs.readFileSync(p, 'utf8')) || {};
-    yamlCache = { mtimeMs: st.mtimeMs, data };
-    return data;
+    yamlCache.set(schemaName, { mtimeMs: st.mtimeMs, data });
+    return { doc: data, mtimeMs: st.mtimeMs };
   } catch (e) {
-    return { databases: {}, error: `schema.yaml okunamadı: ${e.message}` };
+    return { doc: { tables: {}, error: `schema okunamadı: ${e.message}` }, mtimeMs: st.mtimeMs };
   }
 }
 
 /**
- * schema.yaml önbelleğini geçersiz kılar (dosya yazıldıktan sonra).
+ * Şema dosyasını okur (mtime değişmedikçe önbellekten).
+ * `extends` varsa taban dosyayla birleştirir (çocuk kazanır).
+ * Dosya yoksa boş yapı döndürür.
+ * @param {string} schemaName
+ * @returns {{version?:number, schema?:string, common_primary_key?:string[], business_keys?:object, tables?:object}}
  */
-export function invalidateSchemaYaml() {
-  yamlCache = { mtimeMs: 0, data: null };
+export function loadSchemaYaml(schemaName) {
+  if (!schemaName || schemaName === 'unbound') return { tables: {} };
+  const { doc, mtimeMs } = readRawSchemaDoc(schemaName);
+  if (!doc) return { tables: {} };
+  if (!doc.extends) return doc;
+
+  const baseName = String(doc.extends);
+  const base = loadSchemaYaml(baseName);
+  const merged = mergeSchemaDocs(base, doc);
+  // Taban değişirse çocuk önbelleği de tazelensin diye birleşik sonucu
+  // ayrı anahtarda tutmuyoruz; ham dosya mtime'ı yeterli, taban her çağrıda
+  // kendi mtime'ına göre önbellekten gelir.
+  return merged;
 }
 
 /**
- * Bağlantı için schema.yaml'daki tanımı döndürür.
+ * Şema önbelleğini geçersiz kılar (dosya yazıldıktan sonra).
+ * Verilen şemanın kendisi, tabanı ve onu extends eden çocukları temizlenir.
+ * @param {string} [schemaName]
+ */
+export function invalidateSchemaYaml(schemaName) {
+  if (!schemaName) {
+    yamlCache.clear();
+    return;
+  }
+  const affected = new Set([schemaName]);
+  const own = yamlCache.get(schemaName)?.data;
+  if (own?.extends) affected.add(String(own.extends));
+  for (const [name, entry] of yamlCache) {
+    if (entry?.data?.extends && String(entry.data.extends) === schemaName) affected.add(name);
+  }
+  for (const name of affected) yamlCache.delete(name);
+}
+
+/** schema-bindings.yaml'ı okur (mtime önbellekli). */
+export function loadBindings() {
+  const p = bindingsPath();
+  let st;
+  try {
+    st = fs.statSync(p);
+  } catch {
+    return { version: 1, bindings: {} };
+  }
+  if (bindingsCache.data && bindingsCache.mtimeMs === st.mtimeMs) return bindingsCache.data;
+  try {
+    const data = yaml.load(fs.readFileSync(p, 'utf8')) || {};
+    if (!data.bindings || typeof data.bindings !== 'object') data.bindings = {};
+    bindingsCache = { mtimeMs: st.mtimeMs, data };
+    return data;
+  } catch {
+    return { version: 1, bindings: {} };
+  }
+}
+
+/** dbname'den şema adı türetir; eşleşmezse null. */
+export function deriveSchemaFromDbname(dbname) {
+  const db = String(dbname || '').trim().toUpperCase();
+  if (!db) return null;
+  if (db === 'EVDB' || db === 'EVDO' || db === 'RAPOR') return 'evdb';
+  if (/^EVDO_\d+$/.test(db)) return 'evdo_data';
+  if (/^ARC_EVDO_\d+$/.test(db)) return 'arc_evdo';
+  if (db === 'EHACIZ') return 'ehaciz';
+  if (db === 'SICIL') return 'sicil';
+  return null;
+}
+
+/**
+ * Bağlantının şema adını çözer:
+ * seçili VT (database) türetme → schema-bindings.yaml → config.json `schema`
+ * → bağlantının dbname türetme → unbound.
+ * @param {string} connectionName
+ * @param {string|null} [database] Seçili veritabanı (VT)
+ * @returns {string} şema adı veya 'unbound'
+ */
+export function resolveSchemaForConnection(connectionName, database = null) {
+  // Aynı bağlantı üzerinden farklı VT seçilebilir (ör. EVDB bağlantısıyla
+  // EHACIZ). Seçili VT bilinen bir şemaya karşılık geliyorsa o kullanılır.
+  if (database) {
+    const derivedDb = deriveSchemaFromDbname(database);
+    if (derivedDb) return derivedDb;
+  }
+
+  const bindings = loadBindings().bindings || {};
+  const bound = bindings[connectionName];
+  if (bound?.schema && bound.schema !== 'unbound') return String(bound.schema);
+
+  const { connections } = loadConfig();
+  const raw = connections[connectionName];
+  if (!raw) return 'unbound';
+  if (raw.schema) return String(raw.schema);
+  const derived = deriveSchemaFromDbname(raw.dbname || raw.database);
+  return derived || 'unbound';
+}
+
+/**
+ * Bağlantı için şema dokümanını döndürür.
  * @param {string} connectionName
  * @param {object} conn config bağlantısı
+ * @param {string|null} [database] Seçili veritabanı (VT)
  */
-export function yamlForConnection(connectionName, conn) {
-  const doc = loadSchemaYaml();
-  const dbs = doc.databases || {};
-  for (const [env, db] of Object.entries(dbs)) {
-    if (!db) continue;
-    if (db.connection === connectionName) return { env, db, doc };
+export function yamlForConnection(connectionName, conn, database = null) {
+  const schemaName = resolveSchemaForConnection(connectionName, database);
+  const env = conn?.environment || null;
+  if (schemaName === 'unbound') {
+    return { schema: 'unbound', env, db: null, doc: { tables: {} }, unbound: true };
   }
-  // İsim eşleşmezse ortama göre dene.
-  if (conn?.environment && dbs[conn.environment]) {
-    return { env: conn.environment, db: dbs[conn.environment], doc };
+  const doc = loadSchemaYaml(schemaName);
+  return { schema: schemaName, env, db: doc, doc, unbound: false };
+}
+
+/**
+ * Tablo yedek mi? `status: backup|archive` veya tarih ekli ad.
+ * Elle `status: active` her zaman önceliklidir.
+ * @param {string} name
+ * @param {object} [def]
+ */
+export function isBackupTable(name, def) {
+  const status = String(def?.status || '').toLowerCase();
+  if (status === 'active') return false;
+  if (status === 'backup' || status === 'archive') return true;
+  return /_\d{4}(\d{2})?(\d{2})?$/.test(String(name || ''));
+}
+
+/** schema-cross-joins.yaml'ı okur (mtime önbellekli). */
+export function loadCrossJoins() {
+  const p = crossJoinsPath();
+  let st;
+  try {
+    st = fs.statSync(p);
+  } catch {
+    return { version: 1, rules: {} };
   }
-  return { env: null, db: null, doc };
+  if (crossJoinsCache.data && crossJoinsCache.mtimeMs === st.mtimeMs) return crossJoinsCache.data;
+  try {
+    const data = yaml.load(fs.readFileSync(p, 'utf8')) || {};
+    if (!data.rules || typeof data.rules !== 'object') data.rules = {};
+    crossJoinsCache = { mtimeMs: st.mtimeMs, data };
+    return data;
+  } catch {
+    return { version: 1, rules: {} };
+  }
+}
+
+/**
+ * Yönlü çapraz join izni: fromSchema → toSchema.
+ * Aynı şema her zaman izinlidir; farklı şema için kural gerekir.
+ * @param {string} fromSchema
+ * @param {string} toSchema
+ */
+export function canCrossJoin(fromSchema, toSchema) {
+  const from = String(fromSchema || '').toLowerCase();
+  const to = String(toSchema || '').toLowerCase();
+  if (!from || !to) return false;
+  if (from === to) return true;
+  const rules = loadCrossJoins().rules || {};
+  const allowed = rules[from] || rules[from.toUpperCase()] || [];
+  return Array.isArray(allowed) && allowed.map((s) => String(s).toLowerCase()).includes(to);
+}
+
+/** YAML dosyasını atomik yazar. */
+function writeYamlAtomic(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmp, yaml.dump(data, { lineWidth: 120, noRefs: true }), 'utf8');
+  fs.renameSync(tmp, filePath);
+}
+
+/**
+ * config.json bağlantılarıyla schema-bindings.yaml'ı günceller.
+ * Mevcut bağlantıların eşlemesi korunur; silinen bağlantıların kaydı temizlenir.
+ */
+export function syncBindings() {
+  const { connections } = loadConfig();
+  const existing = loadBindings().bindings || {};
+  const bindings = {};
+  for (const [name, raw] of Object.entries(connections)) {
+    const prev = existing[name];
+    let schema = prev?.schema;
+    if (!schema || schema === 'unbound') {
+      schema = raw?.schema ? String(raw.schema) : (deriveSchemaFromDbname(raw?.dbname || raw?.database) || 'unbound');
+    }
+    bindings[name] = {
+      schema,
+      dbname: raw?.dbname || raw?.database || null,
+      environment: raw?.environment || null,
+    };
+  }
+  const doc = {
+    version: 1,
+    updated_at: new Date().toISOString(),
+    bindings,
+  };
+  writeYamlAtomic(bindingsPath(), doc);
+  bindingsCache = { mtimeMs: 0, data: null };
+  return bindings;
 }
 
 /** SQL string literal'i kaçırır. */
@@ -499,6 +750,222 @@ async function pgIdColumns(conn) {
 }
 
 /**
+ * Sybase: tüm tabloların kolonlarını tek sorguda getirir (syncSchema için).
+ * @returns {Promise<Map<string, Array<{name:string,type:string,identity:boolean}>>>}
+ */
+async function sybaseAllColumns(conn, database) {
+  const db = await sybaseManager(conn, database);
+  const r = await db.query(
+    conn.id,
+    `SELECT o.name AS table_name, c.name AS column_name, t.name AS type_name,
+            c.length, c.prec, c.scale, c.status
+       FROM syscolumns c
+       JOIN sysobjects o ON c.id = o.id
+       JOIN systypes t ON c.type = t.usertype
+      WHERE o.type IN (char(85), char(86))
+      ORDER BY o.name, c.colid`,
+    0,
+  );
+  const map = new Map();
+  for (const row of r.rows) {
+    const t = String(row.table_name).trim();
+    if (!map.has(t)) map.set(t, []);
+    map.get(t).push({
+      name: String(row.column_name).trim(),
+      type: formatType(row.type_name, row.length, row.prec, row.scale),
+      identity: (Number(row.status) & 128) !== 0,
+    });
+  }
+  return map;
+}
+
+/**
+ * PostgreSQL: tüm tabloların kolonlarını tek sorguda getirir (syncSchema için).
+ * @returns {Promise<Map<string, Array<{name:string,type:string,identity:boolean}>>>}
+ */
+async function pgAllColumns(conn) {
+  const { withClient } = await import('../mcp/db/pg.mjs');
+  return withClient(conn, async (client) => {
+    const { rows } = await client.query(`
+      SELECT table_name, column_name, data_type
+        FROM information_schema.columns
+       WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+       ORDER BY table_name, ordinal_position`);
+    const map = new Map();
+    for (const row of rows) {
+      if (!map.has(row.table_name)) map.set(row.table_name, []);
+      map.get(row.table_name).push({
+        name: row.column_name,
+        type: row.data_type,
+        identity: false,
+      });
+    }
+    return map;
+  });
+}
+
+/**
+ * Sybase: tüm tabloların birincil anahtar kolonlarını getirir (syncSchema için).
+ * PK constraint'inin işaret ettiği index adı `sysconstraints`'ten alınır,
+ * kolon listesi `sp_helpindex` çıktısından okunur.
+ * @returns {Promise<Map<string, string[]>>}
+ */
+async function sybasePrimaryKeys(conn, database) {
+  const db = await sybaseManager(conn, database);
+  const pkIdx = await db.query(
+    conn.id,
+    `SELECT o.name AS table_name, i.name AS index_name
+       FROM sysconstraints co
+       JOIN sysobjects o ON co.tableid = o.id
+       JOIN sysindexes i ON i.id = co.tableid AND i.indid = co.indexid
+      WHERE co.type = 'P'`,
+    0,
+  );
+  const indexByTable = new Map();
+  for (const row of pkIdx.rows) {
+    const t = String(row.table_name).trim();
+    const idx = String(row.index_name).trim();
+    if (t && idx && !indexByTable.has(t)) indexByTable.set(t, idx);
+  }
+  const map = new Map();
+  for (const [table, indexName] of indexByTable) {
+    try {
+      const h = await db.query(conn.id, `sp_helpindex ${sqlStr(table)}`, 0);
+      const row = h.rows.find((r) => String(r.index_name || '').trim() === indexName);
+      const keys = String(row?.index_keys || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (keys.length) map.set(table, keys);
+    } catch {
+      /* tek tablo hatası diğerlerini durdurmaz */
+    }
+  }
+  return map;
+}
+
+/**
+ * PostgreSQL: tüm tabloların birincil anahtar kolonlarını tek sorguda getirir.
+ * @returns {Promise<Map<string, string[]>>}
+ */
+async function pgPrimaryKeys(conn) {
+  const { withClient } = await import('../mcp/db/pg.mjs');
+  return withClient(conn, async (client) => {
+    const { rows } = await client.query(`
+      SELECT tc.table_name, kcu.column_name
+        FROM information_schema.table_constraints tc
+        JOIN information_schema.key_column_usage kcu
+          ON tc.constraint_name = kcu.constraint_name
+         AND tc.table_schema = kcu.table_schema
+       WHERE tc.constraint_type = 'PRIMARY KEY'
+         AND tc.table_schema NOT IN ('pg_catalog', 'information_schema')
+       ORDER BY tc.table_name, kcu.ordinal_position`);
+    const map = new Map();
+    for (const row of rows) {
+      if (!map.has(row.table_name)) map.set(row.table_name, []);
+      map.get(row.table_name).push(row.column_name);
+    }
+    return map;
+  });
+}
+
+/**
+ * Canlı metadata'yı şema YAML dosyasına yazar.
+ * Elle girilen alanlar (description, note, relationships, business_keys,
+ * kolon desc) korunur; canlıda olmayan tablolar `status: stale` işaretlenir.
+ * @param {string} connectionName
+ * @param {string|null} [database] Hedef VT (verilmezse bağlantının dbname'i)
+ */
+export async function syncSchema(connectionName, database = null) {
+  const { connections } = loadConfig();
+  const raw = connections[connectionName];
+  if (!raw) throw new Error(`Bağlantı bulunamadı: ${connectionName}`);
+  const conn = resolveConnection(raw);
+  const schemaName = resolveSchemaForConnection(connectionName, database);
+  if (schemaName === 'unbound') {
+    throw new Error(`Bağlantı bir şemaya bağlı değil (unbound): ${connectionName}`);
+  }
+
+  const rawDoc = readRawSchemaDoc(schemaName).doc || {};
+  const existingTables = rawDoc.tables || {};
+  const dbName = database || conn.dbname || null;
+
+  const liveTables = conn.type === 'sybase'
+    ? await sybaseTables(conn, dbName, {})
+    : await pgTables(conn, {});
+  const liveCols = conn.type === 'sybase'
+    ? await sybaseAllColumns(conn, dbName)
+    : await pgAllColumns(conn);
+  const livePks = conn.type === 'sybase'
+    ? await sybasePrimaryKeys(conn, dbName).catch(() => new Map())
+    : await pgPrimaryKeys(conn).catch(() => new Map());
+
+  const tables = {};
+  const liveNames = new Set();
+  for (const t of liveTables) {
+    const name = t.name;
+    liveNames.add(name);
+    const existing = existingTables[name] || {};
+    const existingCols = existing.columns || {};
+    const pk = livePks.get(name) || [];
+    const pkSet = new Set(pk.map((c) => c.toUpperCase()));
+    const columns = {};
+    const seenCols = new Set();
+    for (const lc of liveCols.get(name) || []) {
+      const prev = existingCols[lc.name] || existingCols[lc.name.toUpperCase()] || {};
+      columns[lc.name] = {
+        ...prev,
+        type: lc.type || prev.type,
+        ...(lc.identity ? { identity: true } : {}),
+        ...(pkSet.has(lc.name.toUpperCase()) ? { pk: true } : {}),
+      };
+      seenCols.add(lc.name.toUpperCase());
+    }
+    // Canlıda görünmeyen ama elle belgelenmiş kolonları koru.
+    for (const [cname, cdef] of Object.entries(existingCols)) {
+      if (!seenCols.has(cname.toUpperCase())) columns[cname] = cdef;
+    }
+    const status = ['backup', 'archive'].includes(String(existing.status || '').toLowerCase())
+      ? existing.status
+      : 'active';
+    const liveType = t.type === 'view' ? 'view' : 'table';
+    const typeField = liveType === 'view' || existing.type ? { type: liveType } : {};
+    tables[name] = {
+      ...existing,
+      ...typeField,
+      status,
+      ...(pk.length ? { primary_key: pk } : {}),
+      columns,
+    };
+  }
+
+  let staleCount = 0;
+  for (const [name, def] of Object.entries(existingTables)) {
+    if (isMetaKey(name) || liveNames.has(name)) continue;
+    tables[name] = { ...(def || {}), status: 'stale' };
+    staleCount += 1;
+  }
+
+  const doc = {
+    ...rawDoc,
+    version: rawDoc.version || 1,
+    schema: rawDoc.schema || schemaName,
+    updated_at: new Date().toISOString(),
+    source: 'live-sync',
+    tables,
+  };
+  writeYamlAtomic(schemaYamlPath(schemaName), doc);
+  invalidateSchemaYaml(schemaName);
+  clearSchemaCache(connectionName, null);
+  return {
+    schema: schemaName,
+    tables: Object.keys(tables).length,
+    stale: staleCount,
+    updatedAt: doc.updated_at,
+  };
+}
+
+/**
  * İlişkinin kolon çiftlerini normalize eder (yeni `pairs` ya da eski `via`/`toVia`).
  * @param {object} rel
  * @returns {Array<{from:string,to:string}>}
@@ -554,7 +1021,7 @@ function yamlRelations(db) {
  * @param {Map<string, Array<{name:string}>>} columnsByTable
  * @returns {Array<object>}
  */
-function inferredRelations(tables, columnsByTable) {
+function inferredRelations(tables, columnsByTable, documented = {}) {
   const names = new Set(tables.map((t) => t.name.toUpperCase()));
   // Hedef tablonun bilinen kolonları (büyük harf -> gerçek ad).
   const colsByTableUpper = new Map();
@@ -587,6 +1054,14 @@ function inferredRelations(tables, columnsByTable) {
       const key = `${table}|${upper}|${candidate}|${String(toVia).toUpperCase()}`;
       if (seen.has(key)) continue;
       seen.add(key);
+      // Skor: tam ad eşleşmesi (X_OID -> X.X_OID) > X_ID -> X.OID > ARSIVOID;
+      // hedef kolon PK ise ek puan.
+      let score = 1;
+      if (targetCols.get(upper)) score = 3;
+      else if (targetCols.get('OID')) score = 2;
+      const targetPk = (documented?.[candidate]?.primary_key || [])
+        .map((c) => String(c).toUpperCase());
+      if (targetPk.includes(String(toVia).toUpperCase())) score += 1;
       out.push({
         from: table,
         via: col.name,
@@ -596,38 +1071,75 @@ function inferredRelations(tables, columnsByTable) {
         source: 'inferred',
         note: 'Sütun adından çıkarıldı (doğrulanmadı).',
         kind: 'prediction',
+        score,
       });
     }
   }
   return out;
 }
 
+/** Boolean bayrak normalize eder. */
+function truthy(value) {
+  return value === true || value === 1 || value === '1' || value === 'true';
+}
+
 /**
  * Bağlantı için tüm şema bilgisini döndürür (önbellekli).
  * Satır sayıları varsayılan olarak alınmaz; istenirse
  * `getSchema(name, db, { includeRowCounts: true })` (katalog tahmini).
+ * Yedek tablolar varsayılan gizli (`includeBackups`), `stale` tablolar
+ * varsayılan gizli (`includeStale`), `offline` canlı metadata sorgusu yapmaz.
  * @param {string} connectionName
  * @param {string} [database] - seçili veritabanı (yoksa config'deki dbname)
- * @param {{includeRowCounts?: *}} [opts]
+ * @param {{includeRowCounts?: *, includeBackups?: *, includeStale?: *, offline?: *}} [opts]
  */
 export async function getSchema(connectionName, database, opts = {}) {
   const includeRowCounts = wantsRowCounts(opts.includeRowCounts);
+  const includeBackups = truthy(opts.includeBackups);
+  const includeStale = truthy(opts.includeStale);
+  const offline = truthy(opts.offline);
   const { connections } = loadConfig();
   const raw = connections[connectionName];
   if (!raw) throw new Error(`Bağlantı bulunamadı: ${connectionName}`);
   const conn = resolveConnection(raw);
   const dbName = database || conn.dbname || null;
 
-  const cacheKey = `${connectionName}::${dbName || ''}::${includeRowCounts ? 'rows' : 'norows'}`;
+  const cacheKey = `${connectionName}::${dbName || ''}::${includeRowCounts ? 'rows' : 'norows'}`
+    + `::${includeBackups ? 'b' : 'nb'}::${includeStale ? 's' : 'ns'}::${offline ? 'off' : 'on'}`;
   const cached = tableCache.get(cacheKey);
   if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.data;
 
-  const tables = conn.type === 'sybase'
-    ? await sybaseTables(conn, dbName, { includeRowCounts })
-    : await pgTables(conn, { includeRowCounts });
+  const { schema: schemaName, env, db, doc, unbound } = yamlForConnection(connectionName, conn, database);
+  const allDocumented = db?.tables || {};
+  const isExcluded = (name) => {
+    if (isMetaKey(name)) return true;
+    const def = allDocumented[name];
+    if (!includeBackups && isBackupTable(name, def)) return true;
+    if (!includeStale && String(def?.status || '').toLowerCase() === 'stale') return true;
+    return false;
+  };
+  const documented = {};
+  for (const [name, def] of Object.entries(allDocumented)) {
+    if (!isExcluded(name)) documented[name] = def;
+  }
 
-  const { env, db, doc } = yamlForConnection(connectionName, conn);
-  const documented = db?.tables || {};
+  let tables;
+  let currentDb;
+  if (offline) {
+    tables = Object.entries(documented).map(([name, def]) => ({
+      name,
+      type: def?.type === 'view' ? 'view' : 'table',
+      rowCount: null,
+      rowCountSource: null,
+    }));
+    currentDb = dbName;
+  } else {
+    tables = conn.type === 'sybase'
+      ? await sybaseTables(conn, dbName, { includeRowCounts })
+      : await pgTables(conn, { includeRowCounts });
+    tables = tables.filter((t) => !isExcluded(t.name));
+    currentDb = await currentDatabase(conn, dbName).catch(() => null);
+  }
 
   // Tanımlı tabloların kolon adlarını yaml'dan al.
   const columnsByTable = new Map();
@@ -637,39 +1149,44 @@ export async function getSchema(connectionName, database, opts = {}) {
   }
 
   // Tahminler için canlı `*_ID` sütunlarını da ekle (tek sorgu).
-  try {
-    const live = conn.type === 'sybase'
-      ? await sybaseIdColumns(conn, dbName)
-      : await pgIdColumns(conn);
-    for (const [t, cols] of live) {
-      const existing = columnsByTable.get(t) || [];
-      const seen = new Set(existing.map((c) => c.name.toUpperCase()));
-      for (const c of cols) {
-        if (!seen.has(c.name.toUpperCase())) existing.push(c);
+  if (!offline) {
+    try {
+      const live = conn.type === 'sybase'
+        ? await sybaseIdColumns(conn, dbName)
+        : await pgIdColumns(conn);
+      for (const [t, cols] of live) {
+        if (isExcluded(t)) continue;
+        const existing = columnsByTable.get(t) || [];
+        const seen = new Set(existing.map((c) => c.name.toUpperCase()));
+        for (const c of cols) {
+          if (!seen.has(c.name.toUpperCase())) existing.push(c);
+        }
+        columnsByTable.set(t, existing);
       }
-      columnsByTable.set(t, existing);
+    } catch {
+      /* tahmin verisi alınamazsa şema yine döner */
     }
-  } catch {
-    /* tahmin verisi alınamazsa şema yine döner */
   }
 
-  const relations = yamlRelations(db);
+  const relations = yamlRelations({ tables: documented })
+    .filter((r) => !isExcluded(r.from) && !isExcluded(r.to));
   // YAML'da tanımlı bir ilişki (kesin ya da tahmin) canlı çıkarımla tekrarlanmasın.
   const knownKeys = new Set(
     relations.map((r) => `${r.from}|${r.to}|${pairsKey(r.pairs)}`.toUpperCase()),
   );
-  const predictions = inferredRelations(tables, columnsByTable).filter(
+  const predictions = inferredRelations(tables, columnsByTable, documented).filter(
     (p) => !knownKeys.has(
       `${p.from}|${p.to}|${pairsKey(relPairs(p))}`.toUpperCase(),
     ),
   );
 
-  // schema.yaml belirli bir VT için yazılmıştır. Kaynak tablo seçili VT'de
+  // Şema belirli bir VT için yazılmıştır. Kaynak tablo seçili VT'de
   // varsa ilişki gösterilir; hedef tablo yoksa `targetMissing` ile işaretlenir
   // (ör. sözlük ilişkileri operasyonel EVDB'yi gösterir, arşiv VT'sinde hedef yok).
   const tableNames = new Set(tables.map((t) => t.name.toUpperCase()));
+  const isExternal = (name) => String(name || '').includes('.');
   const fromInDb = (r) => tableNames.has(r.from.toUpperCase());
-  const bothInDb = (r) => fromInDb(r) && tableNames.has(r.to.toUpperCase());
+  const bothInDb = (r) => fromInDb(r) && (isExternal(r.to) || tableNames.has(r.to.toUpperCase()));
   const relationsInDb = relations
     .filter(fromInDb)
     .map((r) => (bothInDb(r) ? r : { ...r, targetMissing: true }));
@@ -682,11 +1199,16 @@ export async function getSchema(connectionName, database, opts = {}) {
     connection: connectionName,
     type: conn.type,
     database: dbName,
-    currentDatabase: await currentDatabase(conn, dbName).catch(() => null),
+    currentDatabase: currentDb,
     environment: conn.environment || env || null,
     generatedAt: new Date().toISOString(),
-    schemaYaml: schemaYamlPath(),
-    schemaYamlFound: Boolean(db),
+    schema: schemaName,
+    unbound: Boolean(unbound),
+    warning: unbound
+      ? `Bağlantı bir şemaya bağlı değil (unbound): ${connectionName}. schema-bindings.yaml veya config.json "schema" alanı tanımlayın.`
+      : null,
+    schemaYaml: schemaName !== 'unbound' ? schemaYamlPath(schemaName) : null,
+    schemaYamlFound: Boolean(db) && !unbound,
     commonPrimaryKey: doc?.common_primary_key || [],
     businessKeys: doc?.business_keys || {},
     rowCountsIncluded: includeRowCounts,
@@ -797,7 +1319,7 @@ export async function getTableDetail(connectionName, table, database) {
     ? await sybaseTableDetail(conn, table, dbName)
     : await pgTableDetail(conn, table);
 
-  const { db } = yamlForConnection(connectionName, conn);
+  const { db } = yamlForConnection(connectionName, conn, database);
   const def = db?.tables?.[table] || null;
 
   // Sözlükten gelen kolon açıklamalarını canlı kolon listesine iliştir.
@@ -838,6 +1360,9 @@ export function clearSchemaCache(connectionName, database) {
   if (!connectionName) {
     tableCache.clear();
     detailCache.clear();
+    yamlCache.clear();
+    bindingsCache = { mtimeMs: 0, data: null };
+    crossJoinsCache = { mtimeMs: 0, data: null };
     // Önbellekteki yöneticilerin Java köprülerini kapat (yetim süreç bırakma).
     for (const manager of managerCache.values()) {
       try {

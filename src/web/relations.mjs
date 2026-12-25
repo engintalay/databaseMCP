@@ -20,8 +20,10 @@ import {
   schemaYamlPath,
   loadSchemaYaml,
   yamlForConnection,
+  resolveSchemaForConnection,
   invalidateSchemaYaml,
   clearSchemaCache,
+  isBackupTable,
 } from './schema.mjs';
 
 const VALID_CONFIDENCE = new Set(['high', 'medium', 'low']);
@@ -201,18 +203,14 @@ function listItems(lines, block) {
  */
 export function applyRelationToYaml(text, rel) {
   const lines = text.split('\n');
-  const env = rel.env || 'test';
-  const itemIndent = 10;
+  const itemIndent = 6;
 
-  const dbBlock = findBlock(lines, 0, lines.length, 0, 'databases');
-  if (!dbBlock) {
+  const tablesBlock = findBlock(lines, 0, lines.length, 0, 'tables');
+  if (!tablesBlock) {
     const block = [
-      'databases:',
-      `  ${env}:`,
-      ...(rel.connection ? [`    connection: ${yamlScalar(rel.connection)}`] : []),
-      '    tables:',
-      `      ${rel.from}:`,
-      '        relationships:',
+      'tables:',
+      `  ${rel.from}:`,
+      '    relationships:',
       relationLine(rel, itemIndent),
     ];
     const at = insertPoint(lines, 0, lines.length);
@@ -220,39 +218,11 @@ export function applyRelationToYaml(text, rel) {
     return lines.join('\n');
   }
 
-  let envBlock = findBlock(lines, dbBlock.start, dbBlock.end, 2, env);
-  if (!envBlock) {
-    const block = [
-      `  ${env}:`,
-      ...(rel.connection ? [`    connection: ${yamlScalar(rel.connection)}`] : []),
-      '    tables:',
-      `      ${rel.from}:`,
-      '        relationships:',
-      relationLine(rel, itemIndent),
-    ];
-    const at = insertPoint(lines, dbBlock.start, dbBlock.end);
-    lines.splice(at, 0, ...block);
-    return lines.join('\n');
-  }
-
-  let tablesBlock = findBlock(lines, envBlock.start, envBlock.end, 4, 'tables');
-  if (!tablesBlock) {
-    const block = [
-      '    tables:',
-      `      ${rel.from}:`,
-      '        relationships:',
-      relationLine(rel, itemIndent),
-    ];
-    const at = insertPoint(lines, envBlock.start, envBlock.end);
-    lines.splice(at, 0, ...block);
-    return lines.join('\n');
-  }
-
-  const tableBlock = findBlock(lines, tablesBlock.start, tablesBlock.end, 6, rel.from);
+  const tableBlock = findBlock(lines, tablesBlock.start, tablesBlock.end, 2, rel.from);
   if (!tableBlock) {
     const block = [
-      `      ${rel.from}:`,
-      '        relationships:',
+      `  ${rel.from}:`,
+      '    relationships:',
       relationLine(rel, itemIndent),
     ];
     const at = insertPoint(lines, tablesBlock.start, tablesBlock.end);
@@ -260,9 +230,19 @@ export function applyRelationToYaml(text, rel) {
     return lines.join('\n');
   }
 
-  const relBlock = findBlock(lines, tableBlock.start, tableBlock.end, 8, 'relationships');
+  // `relationships: []` satırını blok biçimine çevir (findBlock inline boş
+  // listeyi blok olarak görmez).
+  const inlineEmptyRe = /^ {4}relationships:\s*\[\s*\]\s*(?:#.*)?$/;
+  for (let i = tableBlock.start; i < tableBlock.end; i++) {
+    if (inlineEmptyRe.test(lines[i])) {
+      lines[i] = '    relationships:';
+      break;
+    }
+  }
+
+  const relBlock = findBlock(lines, tableBlock.start, tableBlock.end, 4, 'relationships');
   if (!relBlock) {
-    const block = ['        relationships:', relationLine(rel, itemIndent)];
+    const block = ['    relationships:', relationLine(rel, itemIndent)];
     const at = insertPoint(lines, tableBlock.start, tableBlock.end);
     lines.splice(at, 0, ...block);
     return lines.join('\n');
@@ -351,44 +331,75 @@ function normalizeRelation(input) {
 }
 
 /**
- * Bağlantı için schema.yaml ortam bloğunu çözer.
+ * Bağlantı için şema dosyasını çözer.
  * @param {string} connectionName
  */
-function resolveEnv(connectionName) {
+function resolveEnv(connectionName, database = null) {
   const { connections } = loadConfig();
   const raw = connections[connectionName];
   if (!raw) throw new Error(`Bağlantı bulunamadı: ${connectionName}`);
   const conn = resolveConnection(raw);
-  const { env } = yamlForConnection(connectionName, conn);
-  return { env: env || conn.environment || 'test', conn };
+  const schema = resolveSchemaForConnection(connectionName, database);
+  if (!schema || schema === 'unbound') {
+    throw new Error(`Bağlantı bir şemaya bağlı değil (unbound): ${connectionName}`);
+  }
+  return { schema, env: conn.environment || null, conn };
+}
+
+/** Tablo yedek/stale mi? (ilişki kaydı için) */
+function isInactiveTable(name, def) {
+  if (!def) return false;
+  if (isBackupTable(name, def)) return true;
+  return String(def.status || '').toLowerCase() === 'stale';
 }
 
 /**
- * İlişkileri schema.yaml'a yazar (tek okuma/tek yazma).
+ * İlişkileri şema dosyasına yazar (tek okuma/tek yazma).
  * @param {string} connectionName
  * @param {Array<object>} relations
  * @returns {Array<object>} yazılan ilişkiler
  */
-export function saveRelations(connectionName, relations) {
-  const { env, conn } = resolveEnv(connectionName);
-  const filePath = schemaYamlPath();
+export function saveRelations(connectionName, relations, database = null) {
+  const { schema, env, conn } = resolveEnv(connectionName, database);
+  const filePath = schemaYamlPath(schema);
+  const doc = loadSchemaYaml(schema);
+  const tables = doc?.tables || {};
   let text = '';
   try {
     text = fs.readFileSync(filePath, 'utf8');
   } catch {
-    text = 'version: 1\ndatabases:\n';
+    text = `version: 1\nschema: ${schema}\ntables:\n`;
   }
 
   const saved = [];
+  const isExternal = (name) => String(name || '').includes('.');
   for (const input of relations) {
-    const rel = normalizeRelation(input);
-    text = applyRelationToYaml(text, { ...rel, env, connection: connectionName });
-    saved.push({ ...rel, env });
+    let rel = normalizeRelation(input);
+    // Çapraz VT referansında yerel tablo `from` olmalı; gerekirse yönü çevir.
+    if (isExternal(rel.from) && !isExternal(rel.to)) {
+      const pairs = rel.pairs.map((p) => ({ from: p.to, to: p.from }));
+      rel = { ...rel, from: rel.to, to: rel.from, pairs, via: pairs[0].from, toVia: pairs[0].to };
+    }
+    if (isExternal(rel.from)) {
+      throw new Error(`Kaynak tablo yerel şemada olmalı (${schema}): ${rel.from}`);
+    }
+    if (!tables[rel.from]) {
+      throw new Error(`Tablo şemada tanımlı değil (${schema}): ${rel.from} -> ${rel.to}`);
+    }
+    if (!isExternal(rel.to) && !tables[rel.to]) {
+      throw new Error(`Tablo şemada tanımlı değil (${schema}): ${rel.from} -> ${rel.to}`);
+    }
+    if (isInactiveTable(rel.from, tables[rel.from])
+      || (!isExternal(rel.to) && isInactiveTable(rel.to, tables[rel.to]))) {
+      throw new Error(`Yedek/arşiv veya stale tablo ilişkisi kaydedilmez: ${rel.from} -> ${rel.to}`);
+    }
+    text = applyRelationToYaml(text, { ...rel, schema, connection: connectionName });
+    saved.push({ ...rel, schema, env });
   }
 
   writeFileAtomic(filePath, text);
-  invalidateSchemaYaml();
-  clearSchemaCache(connectionName, null);
+  invalidateSchemaYaml(schema);
+  clearSchemaCache(connectionName, database);
   return saved;
 }
 
@@ -399,26 +410,22 @@ export function saveRelations(connectionName, relations) {
 export function addRelation(input) {
   const connection = String(input?.connection || '').trim();
   if (!connection) throw new Error('connection gerekli.');
-  const [saved] = saveRelations(connection, [input]);
+  const [saved] = saveRelations(connection, [input], input?.database || null);
   return saved;
 }
 
-/** Env + tablo için tablo bloğunu yeniden bulur (satır kaymasına karşı). */
-function locateTableBlock(lines, env, table) {
-  const dbBlock = findBlock(lines, 0, lines.length, 0, 'databases');
-  if (!dbBlock) return null;
-  const envBlock = findBlock(lines, dbBlock.start, dbBlock.end, 2, env);
-  if (!envBlock) return null;
-  const tablesBlock = findBlock(lines, envBlock.start, envBlock.end, 4, 'tables');
+/** Tablo bloğunu yeniden bulur (satır kaymasına karşı). */
+function locateTableBlock(lines, table) {
+  const tablesBlock = findBlock(lines, 0, lines.length, 0, 'tables');
   if (!tablesBlock) return null;
-  return findBlock(lines, tablesBlock.start, tablesBlock.end, 6, table);
+  return findBlock(lines, tablesBlock.start, tablesBlock.end, 2, table);
 }
 
-/** Env + tablo için relationships bloğunu yeniden bulur. */
-function locateRelationBlock(lines, env, table) {
-  const tableBlock = locateTableBlock(lines, env, table);
+/** Tablo için relationships bloğunu yeniden bulur. */
+function locateRelationBlock(lines, table) {
+  const tableBlock = locateTableBlock(lines, table);
   if (!tableBlock) return null;
-  return findBlock(lines, tableBlock.start, tableBlock.end, 8, 'relationships');
+  return findBlock(lines, tableBlock.start, tableBlock.end, 4, 'relationships');
 }
 
 /**
@@ -429,17 +436,12 @@ function locateRelationBlock(lines, env, table) {
  */
 function removeRelationFromYaml(text, rel) {
   const lines = text.split('\n');
-  const env = rel.env || 'test';
 
-  const dbBlock = findBlock(lines, 0, lines.length, 0, 'databases');
-  if (!dbBlock) return text;
-  const envBlock = findBlock(lines, dbBlock.start, dbBlock.end, 2, env);
-  if (!envBlock) return text;
-  const tablesBlock = findBlock(lines, envBlock.start, envBlock.end, 4, 'tables');
+  const tablesBlock = findBlock(lines, 0, lines.length, 0, 'tables');
   if (!tablesBlock) return text;
-  const tableBlock = findBlock(lines, tablesBlock.start, tablesBlock.end, 6, rel.from);
+  const tableBlock = findBlock(lines, tablesBlock.start, tablesBlock.end, 2, rel.from);
   if (!tableBlock) return text;
-  const relBlock = findBlock(lines, tableBlock.start, tableBlock.end, 8, 'relationships');
+  const relBlock = findBlock(lines, tableBlock.start, tableBlock.end, 4, 'relationships');
   if (!relBlock) return text;
 
   const items = listItems(lines, relBlock);
@@ -456,17 +458,17 @@ function removeRelationFromYaml(text, rel) {
 
   // İlişki kalmadıysa boş `relationships:` (ve boş tablo bloğu) kalmasın.
   // Satır kaydığından blokları baştan bulmak gerekir.
-  const remainingBlock = locateRelationBlock(lines, env, rel.from);
+  const remainingBlock = locateRelationBlock(lines, rel.from);
   if (remainingBlock) {
     const remaining = listItems(lines, remainingBlock).filter((it) => it.text.trim());
     if (!remaining.length) {
-      const tableBlock = locateTableBlock(lines, env, rel.from);
+      const tableBlock = locateTableBlock(lines, rel.from);
       const tableHasOtherContent = tableBlock
         ? lines.slice(tableBlock.start, remainingBlock.keyLine).some((l) => l.trim())
         : false;
       lines.splice(remainingBlock.keyLine, 1);
       if (!tableHasOtherContent && tableBlock) {
-        const table = locateTableBlock(lines, env, rel.from);
+        const table = locateTableBlock(lines, rel.from);
         if (table) lines.splice(table.keyLine, 1);
       }
     }
@@ -474,12 +476,12 @@ function removeRelationFromYaml(text, rel) {
   return lines.join('\n');
 }
 
-/** schema.yaml'ı okur (yoksa iskelet). */
-function readSchemaText() {
+/** Şema dosyasını okur (yoksa iskelet). */
+function readSchemaText(schema) {
   try {
-    return fs.readFileSync(schemaYamlPath(), 'utf8');
+    return fs.readFileSync(schemaYamlPath(schema), 'utf8');
   } catch {
-    return 'version: 1\ndatabases:\n';
+    return `version: 1\nschema: ${schema}\ntables:\n`;
   }
 }
 
@@ -491,16 +493,17 @@ function readSchemaText() {
 export function deleteRelation(input) {
   const connection = String(input?.connection || '').trim();
   if (!connection) throw new Error('connection gerekli.');
-  const { env } = resolveEnv(connection);
+  const database = input?.database || null;
+  const { schema, env } = resolveEnv(connection, database);
   const rel = normalizeRelation(input);
-  const filePath = schemaYamlPath();
-  const before = readSchemaText();
+  const filePath = schemaYamlPath(schema);
+  const before = readSchemaText(schema);
   const after = removeRelationFromYaml(before, { ...rel, env });
   const removed = after !== before;
   if (removed) {
     writeFileAtomic(filePath, after);
-    invalidateSchemaYaml();
-    clearSchemaCache(connection, null);
+    invalidateSchemaYaml(schema);
+    clearSchemaCache(connection, database);
   }
   return { ok: true, removed };
 }
@@ -515,18 +518,19 @@ export function updateRelation(input) {
   if (!connection) throw new Error('connection gerekli.');
   if (!input?.original) throw new Error('original (eski ilişki) gerekli.');
   if (!input?.relation) throw new Error('relation (yeni ilişki) gerekli.');
-  const { env } = resolveEnv(connection);
+  const database = input?.database || null;
+  const { schema, env } = resolveEnv(connection, database);
   const original = normalizeRelation(input.original);
   const next = normalizeRelation({ ...input.relation, from: input.relation.from || original.from });
 
-  const filePath = schemaYamlPath();
-  let text = readSchemaText();
+  const filePath = schemaYamlPath(schema);
+  let text = readSchemaText(schema);
   text = removeRelationFromYaml(text, { ...original, env });
-  text = applyRelationToYaml(text, { ...next, env, connection });
+  text = applyRelationToYaml(text, { ...next, schema, connection });
   writeFileAtomic(filePath, text);
-  invalidateSchemaYaml();
-  clearSchemaCache(connection, null);
-  return { ...next, env };
+  invalidateSchemaYaml(schema);
+  clearSchemaCache(connection, database);
+  return { ...next, schema, env };
 }
 
 /* ---------------- SQL'den ilişki tespiti ---------------- */
@@ -561,8 +565,14 @@ function parseFromTables(sql) {
     const r = /^\s*((?:\[[^\]]+\]|[A-Za-z_][\w$#]*)(?:\.(?:\[[^\]]+\]|[A-Za-z_][\w$#]*)?)*)(?:\s+(?:as\s+)?(\[[^\]]+\]|[A-Za-z_][\w$#]*))?/i.exec(part);
     if (!r) continue;
     const cleanSeg = (s) => String(s).replace(/^\[|\]$/g, '');
-    const segments = r[1].split('.').filter((s) => s.length > 0);
-    const table = cleanSeg(segments[segments.length - 1] || r[1]);
+    const rawName = r[1];
+    const segments = rawName.split('.').filter((s) => s.length > 0);
+    // Çapraz VT referansı (`VT..TABLO` veya `VT.Sahip.TABLO`) korunur;
+    // aynı VT içindeki `Sahip.TABLO` yalnızca tablo adına indirgenir.
+    const isCrossDb = rawName.includes('..') || segments.length >= 3;
+    const table = isCrossDb
+      ? rawName.split('.').map(cleanSeg).join('.')
+      : cleanSeg(segments[segments.length - 1] || rawName);
     let alias = r[2] ? cleanSeg(r[2]) : null;
     if (alias && SQL_KEYWORDS.has(alias.toLowerCase())) alias = null;
     aliases.set((alias || table).toUpperCase(), table);
@@ -580,32 +590,38 @@ function parseFromTables(sql) {
  * @returns {Array<{from:string, to:string, pairs:Array<{from:string,to:string}>}>}
  */
 export function parseJoinRelations(sql) {
-  const s = stripSql(sql);
-  const aliases = parseFromTables(s);
-
+  // Sybase/SSMS betikleri birden çok sorguyu `GO` satırıyla ayırır.
+  const batches = String(sql || '').split(/^\s*GO\s*;?\s*$/im);
   const groups = new Map();
   const eqRe = /\b([A-Za-z_][\w$#]*)\.([A-Za-z_][\w$#]*)\s*=\s*([A-Za-z_][\w$#]*)\.([A-Za-z_][\w$#]*)\b/g;
-  let m;
-  while ((m = eqRe.exec(s))) {
-    const t1 = aliases.get(m[1].toUpperCase());
-    const t2 = aliases.get(m[3].toUpperCase());
-    if (!t1 || !t2) continue;
-    if (t1.toUpperCase() === t2.toUpperCase()) continue;
-    if (/^sys/i.test(t1) || /^sys/i.test(t2)) continue;
 
-    // Tablo çifti sırasından bağımsız grupla; yön ilk karşılaşmadan alınır.
-    const key = [t1.toUpperCase(), t2.toUpperCase()].sort().join('|');
-    let g = groups.get(key);
-    if (!g) {
-      g = { from: t1, to: t2, pairs: [] };
-      groups.set(key, g);
-    }
-    const reversed = g.from.toUpperCase() !== t1.toUpperCase();
-    const cf = reversed ? m[4] : m[2];
-    const ct = reversed ? m[2] : m[4];
-    const pk = `${cf}>${ct}`.toUpperCase();
-    if (!g.pairs.some((p) => `${p.from}>${p.to}`.toUpperCase() === pk)) {
-      g.pairs.push({ from: cf, to: ct });
+  for (const batch of batches) {
+    const s = stripSql(batch);
+    if (!s.trim()) continue;
+    const aliases = parseFromTables(s);
+    eqRe.lastIndex = 0;
+    let m;
+    while ((m = eqRe.exec(s))) {
+      const t1 = aliases.get(m[1].toUpperCase());
+      const t2 = aliases.get(m[3].toUpperCase());
+      if (!t1 || !t2) continue;
+      if (t1.toUpperCase() === t2.toUpperCase()) continue;
+      if (/^sys/i.test(t1) || /^sys/i.test(t2)) continue;
+
+      // Tablo çifti sırasından bağımsız grupla; yön ilk karşılaşmadan alınır.
+      const key = [t1.toUpperCase(), t2.toUpperCase()].sort().join('|');
+      let g = groups.get(key);
+      if (!g) {
+        g = { from: t1, to: t2, pairs: [] };
+        groups.set(key, g);
+      }
+      const reversed = g.from.toUpperCase() !== t1.toUpperCase();
+      const cf = reversed ? m[4] : m[2];
+      const ct = reversed ? m[2] : m[4];
+      const pk = `${cf}>${ct}`.toUpperCase();
+      if (!g.pairs.some((p) => `${p.from}>${p.to}`.toUpperCase() === pk)) {
+        g.pairs.push({ from: cf, to: ct });
+      }
     }
   }
   return [...groups.values()];
@@ -619,7 +635,7 @@ export function parseJoinRelations(sql) {
  * @param {{connection:string, sql:string}} input
  * @returns {Array<{from:string,to:string,pairs:Array<{from:string,to:string}>}>}
  */
-export function findNewDetectedRelations({ connection, sql }) {
+export function findNewDetectedRelations({ connection, sql, database = null }) {
   if (!connection || !sql) return [];
   const found = parseJoinRelations(sql);
   if (!found.length) return [];
@@ -628,10 +644,11 @@ export function findNewDetectedRelations({ connection, sql }) {
   const raw = connections[connection];
   if (!raw) return [];
   const conn = resolveConnection(raw);
-  const { db } = yamlForConnection(connection, conn);
+  const { db } = yamlForConnection(connection, conn, database);
+  const tables = db?.tables || {};
 
   const existing = new Set();
-  for (const [table, def] of Object.entries(db?.tables || {})) {
+  for (const [table, def] of Object.entries(tables)) {
     for (const rel of def?.relationships || []) {
       if (!rel?.to) continue;
       existing.add(
@@ -640,11 +657,33 @@ export function findNewDetectedRelations({ connection, sql }) {
     }
   }
 
-  return found.filter(
-    (r) => !existing.has(
-      `${r.from}|${r.to}|${pairsKey(relPairs(r))}`.toUpperCase(),
-    ),
-  );
+  // Çapraz VT referansı (`VT..TABLO`) yerel şemada aranmaz; dış tablo sayılır.
+  const isExternal = (name) => String(name || '').includes('.');
+  const isActiveLocal = (name) => {
+    const def = tables[name];
+    return Boolean(def) && !isInactiveTable(name, def);
+  };
+
+  return found
+    .map((r) => {
+      // Yerel tablo `from` olacak şekilde yönlendir (dış tablo `to`).
+      if (isExternal(r.from) && !isExternal(r.to)) {
+        return {
+          from: r.to,
+          to: r.from,
+          pairs: r.pairs.map((p) => ({ from: p.to, to: p.from })),
+        };
+      }
+      return r;
+    })
+    .filter((r) => {
+      if (isExternal(r.from)) return false; // yerel tablo yok
+      if (!isActiveLocal(r.from)) return false;
+      if (!isExternal(r.to) && !isActiveLocal(r.to)) return false;
+      return !existing.has(
+        `${r.from}|${r.to}|${pairsKey(relPairs(r))}`.toUpperCase(),
+      );
+    });
 }
 
 /**
@@ -654,8 +693,8 @@ export function findNewDetectedRelations({ connection, sql }) {
  * @param {{connection:string, sql:string}} input
  * @returns {Array<object>} eklenen ilişkiler
  */
-export function recordDetectedRelations({ connection, sql }) {
-  const fresh = findNewDetectedRelations({ connection, sql });
+export function recordDetectedRelations({ connection, sql, database = null }) {
+  const fresh = findNewDetectedRelations({ connection, sql, database });
   if (!fresh.length) return [];
 
   return saveRelations(
@@ -666,5 +705,6 @@ export function recordDetectedRelations({ connection, sql }) {
       source: 'detected',
       note: 'SQL JOIN ifadesinden otomatik tespit edildi (doğrulanmadı).',
     })),
+    database,
   );
 }
