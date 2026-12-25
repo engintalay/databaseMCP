@@ -602,7 +602,21 @@ const server = http.createServer(async (req, res) => {
         if (!found.length) {
           return sendJson(res, 200, { ok: true, found: [], saved: [], message: 'Sorguda JOIN ilişkisi bulunamadı.' });
         }
-        return sendJson(res, 200, { ok: true, found, saved: [] });
+        // Şemada tanımlı olmayan tablolar ilişki kaydını engeller; kullanıcıya bildir.
+        let missingTables = [];
+        try {
+          const schema = await getSchema(connection, body?.database || null, { offline: true });
+          const known = new Set((schema.tables || []).map((t) => String(t.name).toUpperCase()));
+          const missing = new Set();
+          for (const r of found) {
+            if (!known.has(String(r.from).toUpperCase())) missing.add(r.from);
+            if (!known.has(String(r.to).toUpperCase())) missing.add(r.to);
+          }
+          missingTables = [...missing];
+        } catch {
+          /* şema okunamazsa tarama yine döner */
+        }
+        return sendJson(res, 200, { ok: true, found, saved: [], missingTables });
       } catch (err) {
         return sendJson(res, 400, { error: err?.message || String(err) });
       }
@@ -982,6 +996,7 @@ const server = http.createServer(async (req, res) => {
           lastQuery.detectedRelations = findNewDetectedRelations({
             connection: body?.connection,
             sql: body?.query,
+            database: body?.database || null,
           });
         } catch {
           lastQuery.detectedRelations = [];

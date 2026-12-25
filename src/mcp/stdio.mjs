@@ -327,7 +327,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       // JOIN ... ON eşleşmelerini schema.yaml'a "tespit edildi" olarak yaz.
       try {
-        recordDetectedRelations({ connection: selectedConnName, sql: query });
+        recordDetectedRelations({
+          connection: selectedConnName,
+          sql: query,
+          database: conn.dbname || conn.database || null,
+        });
       } catch {
         /* tespit yazımı sorgu sonucunu etkilemez */
       }

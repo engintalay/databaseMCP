@@ -1146,6 +1146,7 @@
         const resolve = (v, dflt) => (typeof v === 'function' ? v() : (v || dflt));
         await postJson('/api/relations', {
           connection: connSel.value,
+          database: state.database || dbSel.value || null,
           from,
           to,
           pairs,
@@ -1271,9 +1272,13 @@
         });
         state.scanResult = r;
         const found = r.found || [];
-        status.className = 'form-status ok';
+        const missing = r.missingTables || [];
+        status.className = 'form-status ' + (missing.length ? 'err' : 'ok');
         status.textContent = found.length
-          ? `${found.length} ilişki bulundu; aşağıdan her birini düzenleyip tek tek ekleyin.`
+          ? `${found.length} ilişki bulundu; aşağıdan her birini düzenleyip tek tek ekleyin.` +
+            (missing.length
+              ? ` Şemada olmayan tablolar: ${missing.join(', ')} — önce "Şemayı Güncelle" yapın.`
+              : '')
           : (r.message || 'İlişki bulunamadı.');
         showResults(found);
       } catch (err) {

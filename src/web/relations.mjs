@@ -610,7 +610,7 @@ export function parseJoinRelations(sql) {
  * @param {{connection:string, sql:string}} input
  * @returns {Array<{from:string,to:string,pairs:Array<{from:string,to:string}>}>}
  */
-export function findNewDetectedRelations({ connection, sql }) {
+export function findNewDetectedRelations({ connection, sql, database = null }) {
   if (!connection || !sql) return [];
   const found = parseJoinRelations(sql);
   if (!found.length) return [];
@@ -619,7 +619,7 @@ export function findNewDetectedRelations({ connection, sql }) {
   const raw = connections[connection];
   if (!raw) return [];
   const conn = resolveConnection(raw);
-  const { db } = yamlForConnection(connection, conn);
+  const { db } = yamlForConnection(connection, conn, database);
   const tables = db?.tables || {};
 
   const existing = new Set();
@@ -653,8 +653,8 @@ export function findNewDetectedRelations({ connection, sql }) {
  * @param {{connection:string, sql:string}} input
  * @returns {Array<object>} eklenen ilişkiler
  */
-export function recordDetectedRelations({ connection, sql }) {
-  const fresh = findNewDetectedRelations({ connection, sql });
+export function recordDetectedRelations({ connection, sql, database = null }) {
+  const fresh = findNewDetectedRelations({ connection, sql, database });
   if (!fresh.length) return [];
 
   return saveRelations(
@@ -665,5 +665,6 @@ export function recordDetectedRelations({ connection, sql }) {
       source: 'detected',
       note: 'SQL JOIN ifadesinden otomatik tespit edildi (doğrulanmadı).',
     })),
+    database,
   );
 }
