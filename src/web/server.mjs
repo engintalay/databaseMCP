@@ -28,6 +28,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
   loadConfig,
   resolveConnection,
@@ -41,7 +42,8 @@ import { generateSql, buildCustomSql, parseSqlAliases, analyzeSybasePlan, analyz
 import { addRelation, deleteRelation, updateRelation, findNewDetectedRelations, parseJoinRelations } from './relations.mjs';
 import { recordTrace, getTrace, clearTrace } from '../trace.mjs';
 
-const ROOT = path.join(import.meta.dirname, '..', '..');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.join(__dirname, '..', '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');
 const PKG = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 

@@ -15,8 +15,15 @@
 
 import path from 'node:path';
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import SyBase from 'node-sybase';
 import { withNoProxy } from './proxy.mjs';
+import { applyJavaEnv } from '../../db/java.js';
+
+// java.config.json / JAVA_HOME / PATH sırasıyla Java'yı seç ve PATH'e uygula.
+applyJavaEnv();
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // Köprü jar'ının mutlak yolu (manifest Class-Path 'lib/...' jar'ın kendi
 // konumuna göre çözülür, bu yüzden CWD'den bağımsızdır).
@@ -24,12 +31,12 @@ const JAR_PATH = (() => {
   // Yamalı köprü (SHOWPLAN mesajlarını result set olarak taşır) repoda vendor'lanır;
   // yoksa node-sybase'ın jar'ına düşülür.
   const vendor = path.join(
-    import.meta.dirname, '..', '..', '..',
+    __dirname, '..', '..', '..',
     'vendor', 'JavaSybaseLink', 'JavaSybaseLink.jar',
   );
   if (fs.existsSync(vendor)) return vendor;
   return path.join(
-    import.meta.dirname,
+    __dirname,
     '..',
     '..',
     '..',

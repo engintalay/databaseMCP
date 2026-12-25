@@ -19,5 +19,8 @@ output/
 # Sybase JDBC köprüsü için üretilen karakter kümesi dosyası (runtime)
 sybaseConfig.properties
 
+# Yerel Java yolu ayarı (makineye özel). Örnek: java.config.example.json
+java.config.json
+
 # Serena (yerel araç durumu)
 .serena/

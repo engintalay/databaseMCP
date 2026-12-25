@@ -50,7 +50,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { encrypt, decrypt, isEncrypted } from './crypto.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 /**
  * İnsan okuyabileceği, uniq bağlantı ID'si üretir. İsimden bağımsızdır;
@@ -70,7 +73,7 @@ function makeReadableId(env) {
 }
 
 /** Varsayılan proje kökündeki config yolu (eski davranış / geriye uyum). */
-const DEFAULT_CONFIG_PATH = path.join(import.meta.dirname, '..', 'config.json');
+const DEFAULT_CONFIG_PATH = path.join(__dirname, '..', 'config.json');
 
 /**
  * Global (kullanıcı seviyesi) config dosyasının varsayılan yolunu döndürür.
@@ -250,9 +253,10 @@ function loadFileConnections(configPath) {
       // enc değeri; çözümü resolveConnection'da yapılır.
       conn.password = passwords[conn.id];
     } else {
-      console.warn(
-        `[config] "${name}" bağlantısı (${conn.id}) için dbpassword.json'da şifre bulunamadı.`
-      );
+      // Şifre kaydı yoksa boş şifre kabul edilir (ör. test VT'si şifresiz).
+      // undefined bırakmak sürücülerde (özellikle node-sybase spawn args)
+      // hataya yol açar; bu yüzden açıkça '' kullanılır.
+      conn.password = '';
     }
     connections[name] = conn;
   };
@@ -346,6 +350,9 @@ function resolveConnection(conn) {
   const resolved = { ...conn };
   if (typeof resolved.password === 'string' && isEncrypted(resolved.password)) {
     resolved.password = decrypt(resolved.password);
+  }
+  if (resolved.password == null) {
+    resolved.password = '';
   }
   if (!resolved.dbname && resolved.database) {
     resolved.dbname = resolved.database;

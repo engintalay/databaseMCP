@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -36,7 +37,8 @@ let activeConnectionId = null;
 let lastQueryDebug = null;
 
 // Debug kaydının diske yazıldığı dosya (git'e düşmez: output/ gitignore'da).
-const DEBUG_FILE = path.join(import.meta.dirname, '..', '..', 'output', 'last-query.json');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DEBUG_FILE = path.join(__dirname, '..', '..', 'output', 'last-query.json');
 
 /**
  * Son sorgu debug kaydını diske yazar. MCP stdio kanalını bozmamak için

@@ -19,6 +19,10 @@ const path = require('node:path');
 const fs = require('node:fs');
 const SyBase = require('node-sybase');
 const { withNoProxy } = require('../proxy');
+const { applyJavaEnv } = require('./java');
+
+// java.config.json / JAVA_HOME / PATH sırasıyla Java'yı seç ve PATH'e uygula.
+applyJavaEnv();
 
 // Köprü jar'ının mutlak yolu (manifest Class-Path 'lib/...' jar'ın kendi
 // konumuna göre çözülür, bu yüzden CWD'den bağımsızdır).
