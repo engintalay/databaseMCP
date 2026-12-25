@@ -781,12 +781,13 @@
         : [{ from: r.via, to: r.toVia || r.via }];
       await postJson('/api/relations', {
         connection: connSel.value,
+        database: state.database || dbSel.value || null,
         from: r.from,
         to: r.to,
         pairs,
         confidence: 'high',
         source: 'verified',
-        note: r.source === 'inferred' ? null : (r.note || null),
+        note: r.note || null,
       });
       await reloadSchemaKeepSelection();
     } catch (err) {
@@ -799,6 +800,7 @@
     try {
       await postJson('/api/relations/delete', {
         connection: connSel.value,
+        database: state.database || dbSel.value || null,
         from: r.from,
         to: r.to,
         pairs: r.pairs || [{ from: r.via, to: r.toVia || r.via }],
@@ -1013,6 +1015,7 @@
         if (!pairs.length) throw new Error('En az bir kaynak kolon seçin.');
         const payload = {
           connection: connSel.value,
+          database: state.database || dbSel.value || null,
           from: from.value.trim(),
           to: to.value.trim(),
           pairs,
@@ -1021,7 +1024,12 @@
           note: note.value.trim() || null,
         };
         if (original) {
-          await postJson('/api/relations/update', { connection: connSel.value, original, relation: payload });
+          await postJson('/api/relations/update', {
+            connection: connSel.value,
+            database: state.database || dbSel.value || null,
+            original,
+            relation: payload,
+          });
           state.editingRelation = null;
         } else {
           await postJson('/api/relations', payload);

@@ -334,12 +334,12 @@ function normalizeRelation(input) {
  * Bağlantı için şema dosyasını çözer.
  * @param {string} connectionName
  */
-function resolveEnv(connectionName) {
+function resolveEnv(connectionName, database = null) {
   const { connections } = loadConfig();
   const raw = connections[connectionName];
   if (!raw) throw new Error(`Bağlantı bulunamadı: ${connectionName}`);
   const conn = resolveConnection(raw);
-  const schema = resolveSchemaForConnection(connectionName);
+  const schema = resolveSchemaForConnection(connectionName, database);
   if (!schema || schema === 'unbound') {
     throw new Error(`Bağlantı bir şemaya bağlı değil (unbound): ${connectionName}`);
   }
@@ -359,8 +359,8 @@ function isInactiveTable(name, def) {
  * @param {Array<object>} relations
  * @returns {Array<object>} yazılan ilişkiler
  */
-export function saveRelations(connectionName, relations) {
-  const { schema, env, conn } = resolveEnv(connectionName);
+export function saveRelations(connectionName, relations, database = null) {
+  const { schema, env, conn } = resolveEnv(connectionName, database);
   const filePath = schemaYamlPath(schema);
   const doc = loadSchemaYaml(schema);
   const tables = doc?.tables || {};
@@ -386,7 +386,7 @@ export function saveRelations(connectionName, relations) {
 
   writeFileAtomic(filePath, text);
   invalidateSchemaYaml(schema);
-  clearSchemaCache(connectionName, null);
+  clearSchemaCache(connectionName, database);
   return saved;
 }
 
@@ -397,7 +397,7 @@ export function saveRelations(connectionName, relations) {
 export function addRelation(input) {
   const connection = String(input?.connection || '').trim();
   if (!connection) throw new Error('connection gerekli.');
-  const [saved] = saveRelations(connection, [input]);
+  const [saved] = saveRelations(connection, [input], input?.database || null);
   return saved;
 }
 
@@ -480,7 +480,8 @@ function readSchemaText(schema) {
 export function deleteRelation(input) {
   const connection = String(input?.connection || '').trim();
   if (!connection) throw new Error('connection gerekli.');
-  const { schema, env } = resolveEnv(connection);
+  const database = input?.database || null;
+  const { schema, env } = resolveEnv(connection, database);
   const rel = normalizeRelation(input);
   const filePath = schemaYamlPath(schema);
   const before = readSchemaText(schema);
@@ -489,7 +490,7 @@ export function deleteRelation(input) {
   if (removed) {
     writeFileAtomic(filePath, after);
     invalidateSchemaYaml(schema);
-    clearSchemaCache(connection, null);
+    clearSchemaCache(connection, database);
   }
   return { ok: true, removed };
 }
@@ -504,7 +505,8 @@ export function updateRelation(input) {
   if (!connection) throw new Error('connection gerekli.');
   if (!input?.original) throw new Error('original (eski ilişki) gerekli.');
   if (!input?.relation) throw new Error('relation (yeni ilişki) gerekli.');
-  const { schema, env } = resolveEnv(connection);
+  const database = input?.database || null;
+  const { schema, env } = resolveEnv(connection, database);
   const original = normalizeRelation(input.original);
   const next = normalizeRelation({ ...input.relation, from: input.relation.from || original.from });
 
@@ -514,7 +516,7 @@ export function updateRelation(input) {
   text = applyRelationToYaml(text, { ...next, schema, connection });
   writeFileAtomic(filePath, text);
   invalidateSchemaYaml(schema);
-  clearSchemaCache(connection, null);
+  clearSchemaCache(connection, database);
   return { ...next, schema, env };
 }
 
