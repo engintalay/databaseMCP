@@ -571,32 +571,38 @@ function parseFromTables(sql) {
  * @returns {Array<{from:string, to:string, pairs:Array<{from:string,to:string}>}>}
  */
 export function parseJoinRelations(sql) {
-  const s = stripSql(sql);
-  const aliases = parseFromTables(s);
-
+  // Sybase/SSMS betikleri birden çok sorguyu `GO` satırıyla ayırır.
+  const batches = String(sql || '').split(/^\s*GO\s*;?\s*$/im);
   const groups = new Map();
   const eqRe = /\b([A-Za-z_][\w$#]*)\.([A-Za-z_][\w$#]*)\s*=\s*([A-Za-z_][\w$#]*)\.([A-Za-z_][\w$#]*)\b/g;
-  let m;
-  while ((m = eqRe.exec(s))) {
-    const t1 = aliases.get(m[1].toUpperCase());
-    const t2 = aliases.get(m[3].toUpperCase());
-    if (!t1 || !t2) continue;
-    if (t1.toUpperCase() === t2.toUpperCase()) continue;
-    if (/^sys/i.test(t1) || /^sys/i.test(t2)) continue;
 
-    // Tablo çifti sırasından bağımsız grupla; yön ilk karşılaşmadan alınır.
-    const key = [t1.toUpperCase(), t2.toUpperCase()].sort().join('|');
-    let g = groups.get(key);
-    if (!g) {
-      g = { from: t1, to: t2, pairs: [] };
-      groups.set(key, g);
-    }
-    const reversed = g.from.toUpperCase() !== t1.toUpperCase();
-    const cf = reversed ? m[4] : m[2];
-    const ct = reversed ? m[2] : m[4];
-    const pk = `${cf}>${ct}`.toUpperCase();
-    if (!g.pairs.some((p) => `${p.from}>${p.to}`.toUpperCase() === pk)) {
-      g.pairs.push({ from: cf, to: ct });
+  for (const batch of batches) {
+    const s = stripSql(batch);
+    if (!s.trim()) continue;
+    const aliases = parseFromTables(s);
+    eqRe.lastIndex = 0;
+    let m;
+    while ((m = eqRe.exec(s))) {
+      const t1 = aliases.get(m[1].toUpperCase());
+      const t2 = aliases.get(m[3].toUpperCase());
+      if (!t1 || !t2) continue;
+      if (t1.toUpperCase() === t2.toUpperCase()) continue;
+      if (/^sys/i.test(t1) || /^sys/i.test(t2)) continue;
+
+      // Tablo çifti sırasından bağımsız grupla; yön ilk karşılaşmadan alınır.
+      const key = [t1.toUpperCase(), t2.toUpperCase()].sort().join('|');
+      let g = groups.get(key);
+      if (!g) {
+        g = { from: t1, to: t2, pairs: [] };
+        groups.set(key, g);
+      }
+      const reversed = g.from.toUpperCase() !== t1.toUpperCase();
+      const cf = reversed ? m[4] : m[2];
+      const ct = reversed ? m[2] : m[4];
+      const pk = `${cf}>${ct}`.toUpperCase();
+      if (!g.pairs.some((p) => `${p.from}>${p.to}`.toUpperCase() === pk)) {
+        g.pairs.push({ from: cf, to: ct });
+      }
     }
   }
   return [...groups.values()];

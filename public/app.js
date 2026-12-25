@@ -1129,7 +1129,7 @@
       if (tag) card.appendChild(el('span', 'tag verified', tag));
     };
 
-    addBtn.addEventListener('click', async () => {
+    const doAdd = async (silent = false) => {
       const from = fromIn.value.trim();
       const to = toIn.value.trim();
       const pairs = pairInputs
@@ -1157,13 +1157,15 @@
         card.classList.add('done');
         lockCard('eklendi');
         setStatusText('', '');
-        if (opts.onAdded) opts.onAdded({ from, to, pairs });
+        if (!silent && opts.onAdded) opts.onAdded({ from, to, pairs });
       } catch (err) {
         addBtn.disabled = false;
         skipBtn.disabled = false;
         setStatusText(err.message || String(err), 'err');
       }
-    });
+    };
+    card._add = doAdd;
+    addBtn.addEventListener('click', () => doAdd(false));
 
     skipBtn.addEventListener('click', () => {
       card.classList.add('skipped');
@@ -1182,9 +1184,10 @@
     wrap.appendChild(el('div', 'hint',
       'SQL çalıştırılmaz; yalnızca FROM bölümündeki tablolar ve ' +
       '"alias.kolon = alias.kolon" eşitlikleri (JOIN ... ON veya WHERE) ayrıştırılır. ' +
+      'Birden çok sorgu `GO` satırıyla ayrılabilir; hepsi tek seferde taranır. ' +
       'Aynı iki tablo arasındaki çoklu eşitlikler tek ilişkide (pairs) toplanır. ' +
-      'Toplu kayıt yapılmaz; her ilişki düzenlenebilir taslak olarak sunulur ve ' +
-      '"Ekle" ile tek tek schema.yaml\'a yazılır; doğrulanmış kayıtlar ezilmez.'));
+      'Her ilişki düzenlenebilir taslak olarak sunulur; "Ekle" ya da "Tümünü Ekle" ile ' +
+      'schema.yaml\'a yazılır; doğrulanmış kayıtlar ezilmez.'));
 
     const ta = document.createElement('textarea');
     ta.className = 'scan-sql';
@@ -1234,6 +1237,7 @@
       results.appendChild(el('div', 'section-label',
         `Bulunan ilişkiler — ${found.length} (her biri düzenlenip tek tek eklenir)`));
       const list = el('div', 'rel-list');
+      const draftCards = [];
       for (const r of found) {
         if (relationIsKnown(r)) {
           const item = el('div', 'rel');
@@ -1244,15 +1248,33 @@
           item.appendChild(el('span', 'tag verified', 'mevcut'));
           list.appendChild(item);
         } else {
-          list.appendChild(relationDraftCard(r, {
+          const card = relationDraftCard(r, {
             confidence: () => conf.value,
             source: () => src.value,
             note: 'SQL sorgusundan tarandı.',
             onAdded: () => reloadSchemaKeepSelection(),
-          }));
+          });
+          draftCards.push(card);
+          list.appendChild(card);
         }
       }
       results.appendChild(list);
+      if (draftCards.length > 1) {
+        const addAllBtn = el('button', 'primary', `Tümünü Ekle (${draftCards.length})`);
+        addAllBtn.addEventListener('click', async () => {
+          addAllBtn.disabled = true;
+          addAllBtn.textContent = 'Ekleniyor…';
+          let added = 0;
+          for (const card of draftCards) {
+            if (card.classList.contains('done') || card.classList.contains('skipped')) continue;
+            await card._add(true);
+            if (card.classList.contains('done')) added++;
+          }
+          addAllBtn.textContent = `${added} ilişki eklendi`;
+          if (added) await reloadSchemaKeepSelection();
+        });
+        results.appendChild(addAllBtn);
+      }
     }
 
     async function run() {
