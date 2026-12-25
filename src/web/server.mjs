@@ -46,6 +46,8 @@ import {
   clearSchemaCache,
   listDatabases,
   yamlForConnection,
+  loadSchemaYaml,
+  deriveSchemaFromDbname,
   syncSchema,
   syncBindings,
 } from './schema.mjs';
@@ -183,7 +185,7 @@ async function fetchTableMeta(connection, database, tableNames, cap = 40) {
  * Şema YAML dosyasındaki kolon/tip/indeks bilgisini SQL üretimi için toplar.
  * Canlı bağlantı gerektirmez; yalnızca izin verilen (aktif) tabloları alır.
  */
-function yamlTableMeta(connection, allowedNames) {
+function yamlTableMeta(connection, allowedNames, database = null) {
   const columnsByTable = {};
   const typesByTable = {};
   const indexesByTable = {};
@@ -191,25 +193,66 @@ function yamlTableMeta(connection, allowedNames) {
   const raw = connections[connection];
   if (!raw) return { columnsByTable, typesByTable, indexesByTable };
   const conn = resolveConnection(raw);
-  const { db } = yamlForConnection(connection, conn);
-  const tables = db?.tables || {};
-  const allowed = allowedNames
-    ? new Set([...allowedNames].map((n) => String(n).toUpperCase()))
+  const allowedList = allowedNames ? [...allowedNames].map((n) => String(n)) : null;
+  const allowed = allowedList
+    ? new Set(allowedList.map((n) => n.toUpperCase()))
     : null;
-  for (const [name, def] of Object.entries(tables)) {
-    if (String(name).startsWith('_')) continue;
-    if (allowed && !allowed.has(name.toUpperCase())) continue;
+  const addMeta = (keyName, def) => {
     const cols = def?.columns || {};
-    columnsByTable[name] = Object.keys(cols);
-    typesByTable[name] = Object.fromEntries(
+    columnsByTable[keyName] = Object.keys(cols);
+    typesByTable[keyName] = Object.fromEntries(
       Object.entries(cols).map(([c, cd]) => [String(c).toUpperCase(), cd?.type || '']),
     );
-    indexesByTable[name] = (def?.indexes || []).map((i) => ({
+    indexesByTable[keyName] = (def?.indexes || []).map((i) => ({
       name: i.name,
       columns: i.columns || [],
     }));
+  };
+  // Yerel şema (seçili VT'ye göre çözülür).
+  const { db } = yamlForConnection(connection, conn, database);
+  const tables = db?.tables || {};
+  for (const [name, def] of Object.entries(tables)) {
+    if (String(name).startsWith('_')) continue;
+    if (allowed && !allowed.has(name.toUpperCase())) continue;
+    addMeta(name, def);
+  }
+  // Dış (VT..TABLO) tablolar: ilgili VT şemasından meta çözülür.
+  if (allowedList) {
+    for (const full of allowedList) {
+      if (!full.includes('..')) continue;
+      const [vt, tbl] = full.split('..');
+      const schemaName = deriveSchemaFromDbname(vt);
+      if (!schemaName) continue;
+      const extDb = loadSchemaYaml(schemaName);
+      const extTables = extDb?.tables || {};
+      const found = Object.keys(extTables).find(
+        (n) => n.toUpperCase() === String(tbl).toUpperCase(),
+      );
+      if (found) addMeta(full, extTables[found]);
+    }
   }
   return { columnsByTable, typesByTable, indexesByTable };
+}
+
+/**
+ * SQL üretimi için tablo adını çözer: yerel tablo seçili şemadan, dış tablo
+ * (`VT..TABLO`) ilgili VT şemasından doğrulanır. Bulunamazsa null.
+ */
+function resolveGenTable(names, raw) {
+  const t = String(raw || '').trim();
+  if (!t) return null;
+  if (t.includes('..')) {
+    const [vt, tbl] = t.split('..');
+    const schemaName = deriveSchemaFromDbname(vt);
+    if (!schemaName) return null;
+    const extDb = loadSchemaYaml(schemaName);
+    const extTables = extDb?.tables || {};
+    const found = Object.keys(extTables).find(
+      (n) => n.toUpperCase() === String(tbl).toUpperCase(),
+    );
+    return found ? `${String(vt).toUpperCase()}..${found}` : null;
+  }
+  return names.get(t.toUpperCase()) || null;
 }
 
 /**
@@ -653,11 +696,12 @@ const server = http.createServer(async (req, res) => {
         const names = new Map(
           (schema.tables || []).map((t) => [String(t.name).toUpperCase(), t.name]),
         );
-        const canonical = names.get(table.toUpperCase());
+        const canonical = resolveGenTable(names, table);
         if (!canonical) {
           return sendJson(res, 400, { error: `Tablo bu veritabanında bulunamadı: ${table}` });
         }
-        const inDb = (n) => names.has(String(n).toUpperCase());
+        const isExternal = (n) => String(n || '').includes('..');
+        const inDb = (n) => isExternal(n) || names.has(String(n).toUpperCase());
         const relations = (schema.relations || []).filter(
           (r) => inDb(r.from) && inDb(r.to) && !r.targetMissing,
         );
@@ -665,7 +709,7 @@ const server = http.createServer(async (req, res) => {
           (r) => inDb(r.from) && inDb(r.to),
         );
         // Kolon doğrulaması: şema YAML'ındaki kolonlar (canlı bağlantı gerekmez).
-        const meta = yamlTableMeta(connection, names.values());
+        const meta = yamlTableMeta(connection, [...names.values(), canonical], body?.database || null);
         const result = generateSql({
           table: canonical,
           relations,
@@ -723,11 +767,12 @@ const server = http.createServer(async (req, res) => {
         );
         const tables = [];
         for (const t of rawTables) {
-          const c = names.get(String(t).trim().toUpperCase());
+          const c = resolveGenTable(names, t);
           if (!c) return sendJson(res, 400, { error: `Tablo bu veritabanında bulunamadı: ${t}` });
           if (!tables.includes(c)) tables.push(c);
         }
-        const inDb = (n) => names.has(String(n).toUpperCase());
+        const isExternal = (n) => String(n || '').includes('..');
+        const inDb = (n) => isExternal(n) || names.has(String(n).toUpperCase());
         const relations = (schema.relations || []).filter(
           (r) => inDb(r.from) && inDb(r.to) && !r.targetMissing,
         );
@@ -755,7 +800,7 @@ const server = http.createServer(async (req, res) => {
 
         // Kolon doğrulaması: şema YAML'ındaki kolon/tip/indeks bilgisi.
         const { columnsByTable, indexesByTable, typesByTable } = yamlTableMeta(
-          connection, names.values(),
+          connection, [...names.values(), ...tables], database,
         );
 
         const result = buildCustomSql({

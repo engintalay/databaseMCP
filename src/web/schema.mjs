@@ -206,7 +206,7 @@ export function loadBindings() {
 }
 
 /** dbname'den şema adı türetir; eşleşmezse null. */
-function deriveSchemaFromDbname(dbname) {
+export function deriveSchemaFromDbname(dbname) {
   const db = String(dbname || '').trim().toUpperCase();
   if (!db) return null;
   if (db === 'EVDB' || db === 'EVDO' || db === 'RAPOR') return 'evdb';

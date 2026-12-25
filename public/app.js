@@ -1330,8 +1330,15 @@
 
   async function loadGenDetail(table) {
     if (state.genDetails[table]) return state.genDetails[table];
-    const qs = new URLSearchParams({ connection: connSel.value, table });
-    const database = state.database || dbSel.value || null;
+    const qs = new URLSearchParams({ connection: connSel.value });
+    let database = state.database || dbSel.value || null;
+    let tbl = table;
+    if (String(table).includes('..')) {
+      const [vt, t] = String(table).split('..');
+      database = vt;
+      tbl = t;
+    }
+    qs.set('table', tbl);
     if (database) qs.set('database', database);
     const res = await fetch(`/api/table?${qs}`);
     const data = await res.json();
@@ -1439,6 +1446,23 @@
 
     pickPanel.appendChild(filterEl);
     pickPanel.appendChild(pickRow);
+
+    // Başka VT'den tablo ekleme (VT..TABLO biçimi).
+    const extRow = el('div', 'gen-crit');
+    const extInput = el('input');
+    extInput.type = 'text';
+    extInput.placeholder = 'Başka VT\'den tablo: VT..TABLO (ör. SICIL..KIMLIK)';
+    extInput.setAttribute('aria-label', 'Başka VT tablosu');
+    const extAddBtn = el('button', 'mini', 'Ekle');
+    extAddBtn.addEventListener('click', () => {
+      const v = extInput.value.trim();
+      if (!v) return;
+      addGenTable(v);
+    });
+    extRow.appendChild(extInput);
+    extRow.appendChild(extAddBtn);
+    pickPanel.appendChild(extRow);
+
     pickPanel.appendChild(chips);
     wrap.appendChild(pickPanel);
 
