@@ -37,7 +37,17 @@ import {
   deleteConnection,
   testConnection,
 } from '../config.mjs';
-import { getSchema, getTableDetail, getTableRowCount, wantsRowCounts, clearSchemaCache, listDatabases } from './schema.mjs';
+import {
+  getSchema,
+  getTableDetail,
+  getTableRowCount,
+  wantsRowCounts,
+  clearSchemaCache,
+  listDatabases,
+  yamlForConnection,
+  syncSchema,
+  syncBindings,
+} from './schema.mjs';
 import { generateSql, buildCustomSql, parseSqlAliases, analyzeSybasePlan, analyzePgPlan, suggestForError } from './sqlgen.mjs';
 import { addRelation, deleteRelation, updateRelation, findNewDetectedRelations, parseJoinRelations } from './relations.mjs';
 import { recordTrace, getTrace, clearTrace } from '../trace.mjs';
@@ -164,6 +174,39 @@ async function fetchTableMeta(connection, database, tableNames, cap = 40) {
       typesByTable[t] = {};
       indexesByTable[t] = [];
     }
+  }
+  return { columnsByTable, typesByTable, indexesByTable };
+}
+
+/**
+ * Şema YAML dosyasındaki kolon/tip/indeks bilgisini SQL üretimi için toplar.
+ * Canlı bağlantı gerektirmez; yalnızca izin verilen (aktif) tabloları alır.
+ */
+function yamlTableMeta(connection, allowedNames) {
+  const columnsByTable = {};
+  const typesByTable = {};
+  const indexesByTable = {};
+  const { connections } = loadConfig();
+  const raw = connections[connection];
+  if (!raw) return { columnsByTable, typesByTable, indexesByTable };
+  const conn = resolveConnection(raw);
+  const { db } = yamlForConnection(connection, conn);
+  const tables = db?.tables || {};
+  const allowed = allowedNames
+    ? new Set([...allowedNames].map((n) => String(n).toUpperCase()))
+    : null;
+  for (const [name, def] of Object.entries(tables)) {
+    if (String(name).startsWith('_')) continue;
+    if (allowed && !allowed.has(name.toUpperCase())) continue;
+    const cols = def?.columns || {};
+    columnsByTable[name] = Object.keys(cols);
+    typesByTable[name] = Object.fromEntries(
+      Object.entries(cols).map(([c, cd]) => [String(c).toUpperCase(), cd?.type || '']),
+    );
+    indexesByTable[name] = (def?.indexes || []).map((i) => ({
+      name: i.name,
+      columns: i.columns || [],
+    }));
   }
   return { columnsByTable, typesByTable, indexesByTable };
 }
@@ -336,6 +379,7 @@ const server = http.createServer(async (req, res) => {
       try {
         const body = await readBody(req);
         const saved = saveConnection(body);
+        try { syncBindings(); } catch { /* binding güncellemesi bağlantı kaydını engellemez */ }
         clearSchemaCache();
         closeWebSybaseManagers();
         return sendJson(res, 200, { ok: true, connection: saved });
@@ -378,6 +422,7 @@ const server = http.createServer(async (req, res) => {
       const name = decodeURIComponent(pathname.slice('/api/connections/'.length));
       try {
         const out = deleteConnection(name);
+        try { syncBindings(); } catch { /* binding güncellemesi silmeyi engellemez */ }
         clearSchemaCache();
         closeWebSybaseManagers();
         return sendJson(res, 200, out);
@@ -404,9 +449,14 @@ const server = http.createServer(async (req, res) => {
       const includeRowCounts = wantsRowCounts(
         url.searchParams.get('rowCounts') ?? url.searchParams.get('includeRowCounts'),
       );
+      const includeBackups = wantsRowCounts(url.searchParams.get('includeBackups'));
+      const includeStale = wantsRowCounts(url.searchParams.get('includeStale'));
+      const offline = wantsRowCounts(url.searchParams.get('offline'));
       const startedAt = Date.now();
       try {
-        const schema = await getSchema(connection, database, { includeRowCounts });
+        const schema = await getSchema(connection, database, {
+          includeRowCounts, includeBackups, includeStale, offline,
+        });
         recordTrace({
           kind: 'schema',
           op: 'get-schema',
@@ -569,7 +619,10 @@ const server = http.createServer(async (req, res) => {
         if (!connection) return sendJson(res, 400, { error: 'connection gerekli.' });
         if (!table) return sendJson(res, 400, { error: 'table gerekli.' });
 
-        const schema = await getSchema(connection, body?.database || null);
+        const schema = await getSchema(connection, body?.database || null, { offline: true });
+        if (schema.unbound) {
+          return sendJson(res, 400, { error: schema.warning || `Bağlantı bir şemaya bağlı değil: ${connection}` });
+        }
         const names = new Map(
           (schema.tables || []).map((t) => [String(t.name).toUpperCase(), t.name]),
         );
@@ -584,11 +637,8 @@ const server = http.createServer(async (req, res) => {
         const predictions = (schema.predictions || []).filter(
           (r) => inDb(r.from) && inDb(r.to),
         );
-        // Kolon doğrulaması: derinlik içindeki tabloların canlı kolonları.
-        const relevant = neighborsWithin(
-          [canonical], [relations, predictions], Number(body?.depth) || 2, 40,
-        );
-        const meta = await fetchTableMeta(connection, body?.database || null, relevant, 40);
+        // Kolon doğrulaması: şema YAML'ındaki kolonlar (canlı bağlantı gerekmez).
+        const meta = yamlTableMeta(connection, names.values());
         const result = generateSql({
           table: canonical,
           relations,
@@ -637,7 +687,10 @@ const server = http.createServer(async (req, res) => {
         if (!rawTables.length) return sendJson(res, 400, { error: 'tables gerekli (en az bir tablo).' });
 
         const database = body?.database || null;
-        const schema = await getSchema(connection, database);
+        const schema = await getSchema(connection, database, { offline: true });
+        if (schema.unbound) {
+          return sendJson(res, 400, { error: schema.warning || `Bağlantı bir şemaya bağlı değil: ${connection}` });
+        }
         const names = new Map(
           (schema.tables || []).map((t) => [String(t.name).toUpperCase(), t.name]),
         );
@@ -660,6 +713,7 @@ const server = http.createServer(async (req, res) => {
             const from = String(r?.from || '').trim();
             const to = String(r?.to || '').trim();
             if (!from || !to) return null;
+            if (!inDb(from) || !inDb(to)) return null;
             let pairs = [];
             if (Array.isArray(r.pairs)) {
               pairs = r.pairs
@@ -672,13 +726,9 @@ const server = http.createServer(async (req, res) => {
           })
           .filter(Boolean);
 
-        // Kolon doğrulaması için seçilenler + grafikte 2 adım içindeki tabloların
-        // canlı kolon/tip/indeks bilgisi (tahmin ilişkilerindeki sahte kolonlar elenir).
-        const relevant = neighborsWithin(
-          tables, [relations, predictions, manualRelations], 2, 40,
-        );
-        const { columnsByTable, indexesByTable, typesByTable } = await fetchTableMeta(
-          connection, database, relevant, 40,
+        // Kolon doğrulaması: şema YAML'ındaki kolon/tip/indeks bilgisi.
+        const { columnsByTable, indexesByTable, typesByTable } = yamlTableMeta(
+          connection, names.values(),
         );
 
         const result = buildCustomSql({
@@ -916,6 +966,34 @@ server.listen(PORT, HOST, () => {
 });
 
 /**
+ * Periyodik şema senkronizasyonu: 24 saatte bir binding + canlı metadata.
+ * DATABASEMCP_SCHEMA_SYNC_MS ile ayarlanır; 0/negatif = kapalı.
+ */
+const SCHEMA_SYNC_MS = process.env.DATABASEMCP_SCHEMA_SYNC_MS !== undefined
+  ? Number(process.env.DATABASEMCP_SCHEMA_SYNC_MS)
+  : 24 * 60 * 60 * 1000;
+let schemaSyncTimer = null;
+
+async function runSchemaSync() {
+  try { syncBindings(); } catch { /* yut */ }
+  const { connections } = loadConfig();
+  for (const name of Object.keys(connections)) {
+    try {
+      await syncSchema(name);
+    } catch {
+      /* tek bağlantı hatası diğerlerini durdurmaz */
+    }
+  }
+}
+
+if (Number.isFinite(SCHEMA_SYNC_MS) && SCHEMA_SYNC_MS > 0) {
+  schemaSyncTimer = setInterval(() => {
+    runSchemaSync().catch(() => { /* yut */ });
+  }, SCHEMA_SYNC_MS);
+  schemaSyncTimer.unref?.();
+}
+
+/**
  * Kapanışta Sybase Java köprüsü çocuk süreçlerini de sonlandır. Aksi hâlde
  * yetim `java -jar JavaSybaseLink.jar` süreçleri birikir ve sonraki
  * başlatmalarda "Connection is already closed" (JZ0C0) hatalarına yol açar.
@@ -930,6 +1008,7 @@ function killChildBridges() {
 
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   process.on(sig, () => {
+    if (schemaSyncTimer) clearInterval(schemaSyncTimer);
     closeWebSybaseManagers();
     killChildBridges();
     process.exit(0);

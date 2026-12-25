@@ -20,8 +20,10 @@ import {
   schemaYamlPath,
   loadSchemaYaml,
   yamlForConnection,
+  resolveSchemaForConnection,
   invalidateSchemaYaml,
   clearSchemaCache,
+  isBackupTable,
 } from './schema.mjs';
 
 const VALID_CONFIDENCE = new Set(['high', 'medium', 'low']);
@@ -201,18 +203,14 @@ function listItems(lines, block) {
  */
 export function applyRelationToYaml(text, rel) {
   const lines = text.split('\n');
-  const env = rel.env || 'test';
-  const itemIndent = 10;
+  const itemIndent = 6;
 
-  const dbBlock = findBlock(lines, 0, lines.length, 0, 'databases');
-  if (!dbBlock) {
+  const tablesBlock = findBlock(lines, 0, lines.length, 0, 'tables');
+  if (!tablesBlock) {
     const block = [
-      'databases:',
-      `  ${env}:`,
-      ...(rel.connection ? [`    connection: ${yamlScalar(rel.connection)}`] : []),
-      '    tables:',
-      `      ${rel.from}:`,
-      '        relationships:',
+      'tables:',
+      `  ${rel.from}:`,
+      '    relationships:',
       relationLine(rel, itemIndent),
     ];
     const at = insertPoint(lines, 0, lines.length);
@@ -220,39 +218,11 @@ export function applyRelationToYaml(text, rel) {
     return lines.join('\n');
   }
 
-  let envBlock = findBlock(lines, dbBlock.start, dbBlock.end, 2, env);
-  if (!envBlock) {
-    const block = [
-      `  ${env}:`,
-      ...(rel.connection ? [`    connection: ${yamlScalar(rel.connection)}`] : []),
-      '    tables:',
-      `      ${rel.from}:`,
-      '        relationships:',
-      relationLine(rel, itemIndent),
-    ];
-    const at = insertPoint(lines, dbBlock.start, dbBlock.end);
-    lines.splice(at, 0, ...block);
-    return lines.join('\n');
-  }
-
-  let tablesBlock = findBlock(lines, envBlock.start, envBlock.end, 4, 'tables');
-  if (!tablesBlock) {
-    const block = [
-      '    tables:',
-      `      ${rel.from}:`,
-      '        relationships:',
-      relationLine(rel, itemIndent),
-    ];
-    const at = insertPoint(lines, envBlock.start, envBlock.end);
-    lines.splice(at, 0, ...block);
-    return lines.join('\n');
-  }
-
-  const tableBlock = findBlock(lines, tablesBlock.start, tablesBlock.end, 6, rel.from);
+  const tableBlock = findBlock(lines, tablesBlock.start, tablesBlock.end, 2, rel.from);
   if (!tableBlock) {
     const block = [
-      `      ${rel.from}:`,
-      '        relationships:',
+      `  ${rel.from}:`,
+      '    relationships:',
       relationLine(rel, itemIndent),
     ];
     const at = insertPoint(lines, tablesBlock.start, tablesBlock.end);
@@ -260,9 +230,19 @@ export function applyRelationToYaml(text, rel) {
     return lines.join('\n');
   }
 
-  const relBlock = findBlock(lines, tableBlock.start, tableBlock.end, 8, 'relationships');
+  // `relationships: []` satırını blok biçimine çevir (findBlock inline boş
+  // listeyi blok olarak görmez).
+  const inlineEmptyRe = /^ {4}relationships:\s*\[\s*\]\s*(?:#.*)?$/;
+  for (let i = tableBlock.start; i < tableBlock.end; i++) {
+    if (inlineEmptyRe.test(lines[i])) {
+      lines[i] = '    relationships:';
+      break;
+    }
+  }
+
+  const relBlock = findBlock(lines, tableBlock.start, tableBlock.end, 4, 'relationships');
   if (!relBlock) {
-    const block = ['        relationships:', relationLine(rel, itemIndent)];
+    const block = ['    relationships:', relationLine(rel, itemIndent)];
     const at = insertPoint(lines, tableBlock.start, tableBlock.end);
     lines.splice(at, 0, ...block);
     return lines.join('\n');
@@ -351,7 +331,7 @@ function normalizeRelation(input) {
 }
 
 /**
- * Bağlantı için schema.yaml ortam bloğunu çözer.
+ * Bağlantı için şema dosyasını çözer.
  * @param {string} connectionName
  */
 function resolveEnv(connectionName) {
@@ -359,35 +339,53 @@ function resolveEnv(connectionName) {
   const raw = connections[connectionName];
   if (!raw) throw new Error(`Bağlantı bulunamadı: ${connectionName}`);
   const conn = resolveConnection(raw);
-  const { env } = yamlForConnection(connectionName, conn);
-  return { env: env || conn.environment || 'test', conn };
+  const schema = resolveSchemaForConnection(connectionName);
+  if (!schema || schema === 'unbound') {
+    throw new Error(`Bağlantı bir şemaya bağlı değil (unbound): ${connectionName}`);
+  }
+  return { schema, env: conn.environment || null, conn };
+}
+
+/** Tablo yedek/stale mi? (ilişki kaydı için) */
+function isInactiveTable(name, def) {
+  if (!def) return false;
+  if (isBackupTable(name, def)) return true;
+  return String(def.status || '').toLowerCase() === 'stale';
 }
 
 /**
- * İlişkileri schema.yaml'a yazar (tek okuma/tek yazma).
+ * İlişkileri şema dosyasına yazar (tek okuma/tek yazma).
  * @param {string} connectionName
  * @param {Array<object>} relations
  * @returns {Array<object>} yazılan ilişkiler
  */
 export function saveRelations(connectionName, relations) {
-  const { env, conn } = resolveEnv(connectionName);
-  const filePath = schemaYamlPath();
+  const { schema, env, conn } = resolveEnv(connectionName);
+  const filePath = schemaYamlPath(schema);
+  const doc = loadSchemaYaml(schema);
+  const tables = doc?.tables || {};
   let text = '';
   try {
     text = fs.readFileSync(filePath, 'utf8');
   } catch {
-    text = 'version: 1\ndatabases:\n';
+    text = `version: 1\nschema: ${schema}\ntables:\n`;
   }
 
   const saved = [];
   for (const input of relations) {
     const rel = normalizeRelation(input);
-    text = applyRelationToYaml(text, { ...rel, env, connection: connectionName });
-    saved.push({ ...rel, env });
+    if (!tables[rel.from] || !tables[rel.to]) {
+      throw new Error(`Tablo şemada tanımlı değil (${schema}): ${rel.from} -> ${rel.to}`);
+    }
+    if (isInactiveTable(rel.from, tables[rel.from]) || isInactiveTable(rel.to, tables[rel.to])) {
+      throw new Error(`Yedek/arşiv veya stale tablo ilişkisi kaydedilmez: ${rel.from} -> ${rel.to}`);
+    }
+    text = applyRelationToYaml(text, { ...rel, schema, connection: connectionName });
+    saved.push({ ...rel, schema, env });
   }
 
   writeFileAtomic(filePath, text);
-  invalidateSchemaYaml();
+  invalidateSchemaYaml(schema);
   clearSchemaCache(connectionName, null);
   return saved;
 }
@@ -403,22 +401,18 @@ export function addRelation(input) {
   return saved;
 }
 
-/** Env + tablo için tablo bloğunu yeniden bulur (satır kaymasına karşı). */
-function locateTableBlock(lines, env, table) {
-  const dbBlock = findBlock(lines, 0, lines.length, 0, 'databases');
-  if (!dbBlock) return null;
-  const envBlock = findBlock(lines, dbBlock.start, dbBlock.end, 2, env);
-  if (!envBlock) return null;
-  const tablesBlock = findBlock(lines, envBlock.start, envBlock.end, 4, 'tables');
+/** Tablo bloğunu yeniden bulur (satır kaymasına karşı). */
+function locateTableBlock(lines, table) {
+  const tablesBlock = findBlock(lines, 0, lines.length, 0, 'tables');
   if (!tablesBlock) return null;
-  return findBlock(lines, tablesBlock.start, tablesBlock.end, 6, table);
+  return findBlock(lines, tablesBlock.start, tablesBlock.end, 2, table);
 }
 
-/** Env + tablo için relationships bloğunu yeniden bulur. */
-function locateRelationBlock(lines, env, table) {
-  const tableBlock = locateTableBlock(lines, env, table);
+/** Tablo için relationships bloğunu yeniden bulur. */
+function locateRelationBlock(lines, table) {
+  const tableBlock = locateTableBlock(lines, table);
   if (!tableBlock) return null;
-  return findBlock(lines, tableBlock.start, tableBlock.end, 8, 'relationships');
+  return findBlock(lines, tableBlock.start, tableBlock.end, 4, 'relationships');
 }
 
 /**
@@ -429,17 +423,12 @@ function locateRelationBlock(lines, env, table) {
  */
 function removeRelationFromYaml(text, rel) {
   const lines = text.split('\n');
-  const env = rel.env || 'test';
 
-  const dbBlock = findBlock(lines, 0, lines.length, 0, 'databases');
-  if (!dbBlock) return text;
-  const envBlock = findBlock(lines, dbBlock.start, dbBlock.end, 2, env);
-  if (!envBlock) return text;
-  const tablesBlock = findBlock(lines, envBlock.start, envBlock.end, 4, 'tables');
+  const tablesBlock = findBlock(lines, 0, lines.length, 0, 'tables');
   if (!tablesBlock) return text;
-  const tableBlock = findBlock(lines, tablesBlock.start, tablesBlock.end, 6, rel.from);
+  const tableBlock = findBlock(lines, tablesBlock.start, tablesBlock.end, 2, rel.from);
   if (!tableBlock) return text;
-  const relBlock = findBlock(lines, tableBlock.start, tableBlock.end, 8, 'relationships');
+  const relBlock = findBlock(lines, tableBlock.start, tableBlock.end, 4, 'relationships');
   if (!relBlock) return text;
 
   const items = listItems(lines, relBlock);
@@ -456,17 +445,17 @@ function removeRelationFromYaml(text, rel) {
 
   // İlişki kalmadıysa boş `relationships:` (ve boş tablo bloğu) kalmasın.
   // Satır kaydığından blokları baştan bulmak gerekir.
-  const remainingBlock = locateRelationBlock(lines, env, rel.from);
+  const remainingBlock = locateRelationBlock(lines, rel.from);
   if (remainingBlock) {
     const remaining = listItems(lines, remainingBlock).filter((it) => it.text.trim());
     if (!remaining.length) {
-      const tableBlock = locateTableBlock(lines, env, rel.from);
+      const tableBlock = locateTableBlock(lines, rel.from);
       const tableHasOtherContent = tableBlock
         ? lines.slice(tableBlock.start, remainingBlock.keyLine).some((l) => l.trim())
         : false;
       lines.splice(remainingBlock.keyLine, 1);
       if (!tableHasOtherContent && tableBlock) {
-        const table = locateTableBlock(lines, env, rel.from);
+        const table = locateTableBlock(lines, rel.from);
         if (table) lines.splice(table.keyLine, 1);
       }
     }
@@ -474,12 +463,12 @@ function removeRelationFromYaml(text, rel) {
   return lines.join('\n');
 }
 
-/** schema.yaml'ı okur (yoksa iskelet). */
-function readSchemaText() {
+/** Şema dosyasını okur (yoksa iskelet). */
+function readSchemaText(schema) {
   try {
-    return fs.readFileSync(schemaYamlPath(), 'utf8');
+    return fs.readFileSync(schemaYamlPath(schema), 'utf8');
   } catch {
-    return 'version: 1\ndatabases:\n';
+    return `version: 1\nschema: ${schema}\ntables:\n`;
   }
 }
 
@@ -491,15 +480,15 @@ function readSchemaText() {
 export function deleteRelation(input) {
   const connection = String(input?.connection || '').trim();
   if (!connection) throw new Error('connection gerekli.');
-  const { env } = resolveEnv(connection);
+  const { schema, env } = resolveEnv(connection);
   const rel = normalizeRelation(input);
-  const filePath = schemaYamlPath();
-  const before = readSchemaText();
+  const filePath = schemaYamlPath(schema);
+  const before = readSchemaText(schema);
   const after = removeRelationFromYaml(before, { ...rel, env });
   const removed = after !== before;
   if (removed) {
     writeFileAtomic(filePath, after);
-    invalidateSchemaYaml();
+    invalidateSchemaYaml(schema);
     clearSchemaCache(connection, null);
   }
   return { ok: true, removed };
@@ -515,18 +504,18 @@ export function updateRelation(input) {
   if (!connection) throw new Error('connection gerekli.');
   if (!input?.original) throw new Error('original (eski ilişki) gerekli.');
   if (!input?.relation) throw new Error('relation (yeni ilişki) gerekli.');
-  const { env } = resolveEnv(connection);
+  const { schema, env } = resolveEnv(connection);
   const original = normalizeRelation(input.original);
   const next = normalizeRelation({ ...input.relation, from: input.relation.from || original.from });
 
-  const filePath = schemaYamlPath();
-  let text = readSchemaText();
+  const filePath = schemaYamlPath(schema);
+  let text = readSchemaText(schema);
   text = removeRelationFromYaml(text, { ...original, env });
-  text = applyRelationToYaml(text, { ...next, env, connection });
+  text = applyRelationToYaml(text, { ...next, schema, connection });
   writeFileAtomic(filePath, text);
-  invalidateSchemaYaml();
+  invalidateSchemaYaml(schema);
   clearSchemaCache(connection, null);
-  return { ...next, env };
+  return { ...next, schema, env };
 }
 
 /* ---------------- SQL'den ilişki tespiti ---------------- */
@@ -629,9 +618,10 @@ export function findNewDetectedRelations({ connection, sql }) {
   if (!raw) return [];
   const conn = resolveConnection(raw);
   const { db } = yamlForConnection(connection, conn);
+  const tables = db?.tables || {};
 
   const existing = new Set();
-  for (const [table, def] of Object.entries(db?.tables || {})) {
+  for (const [table, def] of Object.entries(tables)) {
     for (const rel of def?.relationships || []) {
       if (!rel?.to) continue;
       existing.add(
@@ -640,10 +630,17 @@ export function findNewDetectedRelations({ connection, sql }) {
     }
   }
 
+  // Yalnızca aynı şemadaki aktif tablolar arasındaki ilişkiler kaydedilir.
+  const isActive = (name) => {
+    const def = tables[name];
+    return Boolean(def) && !isInactiveTable(name, def);
+  };
+
   return found.filter(
-    (r) => !existing.has(
-      `${r.from}|${r.to}|${pairsKey(relPairs(r))}`.toUpperCase(),
-    ),
+    (r) => isActive(r.from) && isActive(r.to)
+      && !existing.has(
+        `${r.from}|${r.to}|${pairsKey(relPairs(r))}`.toUpperCase(),
+      ),
   );
 }
 
