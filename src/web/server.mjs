@@ -861,9 +861,9 @@ const server = http.createServer(async (req, res) => {
         if (!rawConn) return sendJson(res, 400, { error: `Bağlantı bulunamadı: ${connection}` });
         const conn = resolveConnection(rawConn);
         const database = body?.database || null;
-        // Satır sayıları planda da varsayılan olarak hesaplanmaz; istenirse
-        // yalnızca sorgudaki tablolar için katalog/SP tahmini alınır.
-        const includeRowCounts = wantsRowCounts(body?.includeRowCounts ?? body?.rowCounts);
+        // Satır sayıları plan analizinde ZORUNLUDUR: COUNT(*) çalıştırılmaz,
+        // yalnızca katalog/SP tahmini (Sybase sp_spaceused, PG reltuples) alınır.
+        const includeRowCounts = true;
 
         let schema = { tables: [] };
         try { schema = await getSchema(connection, database); } catch { /* meta olmadan devam */ }
@@ -871,23 +871,42 @@ const server = http.createServer(async (req, res) => {
           (schema.tables || []).map((t) => [String(t.name).toUpperCase(), t.rowCount]),
         );
 
-        const aliases = parseSqlAliases(sql);
-        const refTables = [...new Set([...aliases.values()])].slice(0, 12);
+        // FROM/JOIN tablolarını VT önekiyle birlikte çıkar (VT..TABLO / VT.Sahip.TABLO).
+        const refs = new Map();
+        {
+          const reRef = /\b(?:from|join)\s+((?:\[[^\]]+\]|[A-Za-z_][\w$#]*)(?:\.(?:\[[^\]]+\]|[A-Za-z_][\w$#]*)?)*)/gi;
+          let rm;
+          while ((rm = reRef.exec(sql))) {
+            const raw = rm[1];
+            const segs = raw.split('.').map((s) => s.replace(/^\[|\]$/g, '')).filter(Boolean);
+            const table = segs[segs.length - 1];
+            if (!table) continue;
+            const vt = (segs.length >= 3 || raw.includes('..')) ? segs[0] : null;
+            const key = table.toUpperCase();
+            if (!refs.has(key)) refs.set(key, { table, database: vt || database || null });
+          }
+        }
+        const refTables = [...refs.values()].slice(0, 12);
         const metaByTable = {};
-        for (const t of refTables) {
+        for (const { table: t, database: tDb } of refTables) {
           const meta = { rowCount: rowCountByName.get(String(t).toUpperCase()) ?? null, columns: [], indexes: [] };
-          if (includeRowCounts && meta.rowCount == null) {
+          if (meta.rowCount == null) {
             try {
-              const rc = await getTableRowCount(connection, t, database);
+              const rc = await getTableRowCount(connection, t, tDb);
               meta.rowCount = rc.rowCount;
             } catch { /* tahmin alınamazsa null kalır */ }
           }
           try {
-            const detail = await getTableDetail(connection, t, database);
+            const detail = await getTableDetail(connection, t, tDb);
             meta.columns = (detail.columns || []).map((c) => c.name);
-            meta.indexes = (detail.indexes || []).map((i) => ({ name: i.name, columns: i.columns || [] }));
+            meta.indexes = (detail.indexes || []).map((i) => ({
+              name: i.name,
+              columns: i.columns || [],
+              unique: Boolean(i.unique),
+            }));
           } catch { /* tablo detayı alınamazsa meta boş kalır */ }
           metaByTable[t] = meta;
+          metaByTable[String(t).toUpperCase()] = meta;
         }
 
         let plan = '';

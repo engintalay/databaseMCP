@@ -304,6 +304,65 @@ export function analyzeSybasePlan(plan, sql, metaByTable = {}) {
       findings.push({ level: 'warn', table, message: `${table}: erişim türü planda belirlenemedi.` });
     }
   }
+  // JOIN kardinalitesi / çoklama riski: tahmini satır sayıları + tekil indeksler.
+  const isUniqueCol = (table, col) => {
+    const meta = metaOf(table);
+    const cu = String(col).toUpperCase();
+    return (meta.indexes || []).some((ix) => {
+      const cols = (ix.columns || []).map((c) => String(c).toUpperCase());
+      return ix.unique && cols.length === 1 && cols[0] === cu;
+    });
+  };
+  const hasIndexCol = (table, col) => {
+    const meta = metaOf(table);
+    const cu = String(col).toUpperCase();
+    return (meta.indexes || []).some((ix) => (ix.columns || []).some((c) => String(c).toUpperCase() === cu));
+  };
+  const fmtRc = (n) => (n == null ? '?' : Number(n).toLocaleString('tr-TR'));
+  const seenJoin = new Set();
+  {
+    const reJ = /\b([A-Za-z_][\w$#]*)\.([A-Za-z_][\w$#]*)\s*(?:=|\*=)\s*([A-Za-z_][\w$#]*)\.([A-Za-z_][\w$#]*)/g;
+    let jm;
+    while ((jm = reJ.exec(String(sql || '')))) {
+      const t1 = aliases.get(jm[1].toUpperCase());
+      const t2 = aliases.get(jm[3].toUpperCase());
+      if (!t1 || !t2 || t1.toUpperCase() === t2.toUpperCase()) continue;
+      const c1 = jm[2];
+      const c2 = jm[4];
+      const key = [t1, c1, t2, c2].map((s) => String(s).toUpperCase()).sort().join('|');
+      if (seenJoin.has(key)) continue;
+      seenJoin.add(key);
+      const u1 = isUniqueCol(t1, c1);
+      const u2 = isUniqueCol(t2, c2);
+      const rcTxt = ` (tahmini ${t1}=${fmtRc(metaOf(t1).rowCount)}, ${t2}=${fmtRc(metaOf(t2).rowCount)} satır)`;
+      if (!u1 && !u2) {
+        findings.push({
+          level: 'warn', table: t1,
+          message: `Çoklama riski: ${t1}.${c1} = ${t2}.${c2} — iki kolon da tekil değil (N:N)${rcTxt}.`,
+          suggestion: 'Sonuç satırları çoklanabilir; DISTINCT veya daha seçici join/WHERE filtresi ekleyin.',
+        });
+      } else {
+        findings.push({
+          level: 'ok', table: t1,
+          message: `Join ${t1}.${c1} = ${t2}.${c2}: ${u1 ? t1 : t2} tarafı tekil (çoklama beklenmez)${rcTxt}.`,
+        });
+      }
+      if (!hasIndexCol(t1, c1)) {
+        findings.push({
+          level: 'warn', table: t1,
+          message: `${t1}.${c1} join kolonunda indeks yok.`,
+          suggestion: `CREATE INDEX ix_${t1.toLowerCase()}_${String(c1).toLowerCase()} ON ${t1} (${c1})`,
+        });
+      }
+      if (!hasIndexCol(t2, c2)) {
+        findings.push({
+          level: 'warn', table: t2,
+          message: `${t2}.${c2} join kolonunda indeks yok.`,
+          suggestion: `CREATE INDEX ix_${t2.toLowerCase()}_${String(c2).toLowerCase()} ON ${t2} (${c2})`,
+        });
+      }
+    }
+  }
   if (!findings.length) {
     findings.push({ level: 'warn', table: '', message: 'Planda tablo erişimi bulunamadı.', suggestion: 'Sorgu yalnızca sabit değerler içeriyor olabilir; FROM/JOIN tablolarını kontrol edin.' });
   }

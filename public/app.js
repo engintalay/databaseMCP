@@ -1840,6 +1840,7 @@
         connection: connSel.value,
         database: state.database || dbSel.value || null,
         sql: q,
+        includeRowCounts: true,
       });
       showPlanResult(box, r);
     } catch (err) {
